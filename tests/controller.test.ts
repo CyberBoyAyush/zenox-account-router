@@ -755,6 +755,33 @@ describe.each(providers)('%s monitoring scheduling', provider => {
   })
 })
 
+describe('state cleanup', () => {
+  it('forgets usage of accounts that are no longer configured, keeping everything else', async () => {
+    const state = emptyState()
+    const later = { until: epoch + 3_600_000, confirmedAt: epoch }
+    for (const key of ['anthropic:a', 'anthropic:b', 'anthropic:key', 'anthropic:removed', 'openai:a', 'constructor:a', 'anthropic', ':a']) {
+      const [provider, id = ''] = key.split(':') as [ProviderID, string]
+      state.usage[key] = snapshot(provider, id)
+      state.cooldowns[key] = later
+    }
+    state.sticky.anthropic = 'a'
+    state.activity = { anthropic: epoch }
+    const f = fixture('anthropic', { state })
+    const kept = ['anthropic:a', 'anthropic:b', 'anthropic:key']
+    expect(Object.keys(f.state.usage).sort()).toEqual(kept)
+    // A live cooldown survives removal, so re-adding the account still knows it is out; it goes once it expires.
+    expect(Object.keys(f.state.cooldowns)).toHaveLength(8)
+    expect(f.state.sticky).toEqual({ anthropic: 'a' })
+    expect(f.state.activity).toEqual({ anthropic: epoch })
+    await f.controller.initialize('anthropic')
+    expect(f.persist.mock.calls.at(-1)?.[0].usage).not.toHaveProperty(['anthropic:removed'])
+    expect(f.persist.mock.calls.at(-1)?.[0].cooldowns).toHaveProperty(['anthropic:removed'])
+    f.advance(3_600_000)
+    await f.controller.tick()
+    expect(f.state.cooldowns).toEqual({})
+  })
+})
+
 describe('provider-specific attribution guards', () => {
   it('requires OpenAI outgoing workspace identity as well as the bearer token', async () => {
     const f = fixture('openai')
@@ -861,6 +888,7 @@ async function converse(f: Fixture, sessionID = 'busy', kind: RequestScope['kind
 describe.each(providers)('%s smart routing at cache-safe prompts', provider => {
   // Anthropic's default prompt cache lasts 5 minutes, OpenAI's 30 minutes.
   const cache = DEFAULT_CACHE_WINDOW_MS[provider]
+  const fresh = { newSession: true }
   async function started(options: Parameters<typeof fixture>[1] = {}, plan: Record<string, Windows> = userCase) {
     const f = fixture(provider, { cold: true, ...options })
     f.setMonitor(usageBy(f, plan))
@@ -897,10 +925,12 @@ describe.each(providers)('%s smart routing at cache-safe prompts', provider => {
     const f = await started()
     await converse(f)
     f.advance(cache - minutes(1))
+    // OpenAI's 30-minute cache outlasts the poll interval; the WAIT line only uses fresh usage.
+    await f.controller.refresh(provider)
     await f.controller.rebalance(provider, 'new-thread')
     expect(f.activate).not.toHaveBeenCalled()
-    expect(f.decisions.at(-1)).toMatchObject({ event: 'wait', from: 'Synthetic a' })
-    expect(f.decisions.at(-1)?.reason).toContain(`${(cache - minutes(1)) / 60_000}m ago`)
+    expect(f.decisions.at(-1)).toMatchObject({ event: 'wait', from: 'Synthetic a', to: 'Synthetic b' })
+    expect(f.decisions.at(-1)?.reason).toMatch(new RegExp(`^New session: moving to Synthetic b would help, but a conversation used Synthetic a ${(cache - minutes(1)) / 60_000}m ago, so it waits until that prompt cache goes cold\\. Why move: Synthetic b's 5-hour window resets in 1h \\d+m, Synthetic a's in 3h \\d+m; use the allowance that expires first\\.$`))
     // Later prompts of the same session are not logged again while waiting.
     await f.controller.rebalance(provider, 'new-thread')
     expect(f.decisions.filter(item => item.event === 'wait')).toHaveLength(1)
@@ -1000,6 +1030,101 @@ describe.each(providers)('%s smart routing at cache-safe prompts', provider => {
     await f.controller.rebalance(provider, 'new')
     expect(f.activate).toHaveBeenCalledWith(provider, 'b')
     expect(f.decisions.at(-1)?.reason).toBe('Synthetic a has under 5% left.')
+  })
+
+  it('does not log WAIT when waiting holds back nothing better', async () => {
+    for (const plan of [{ a: { session: hours(1) }, b: { session: hours(4) } }, { a: { session: hours(4) }, b: { session: hours(4), used: 97 } }]) {
+      const f = await started({}, plan)
+      await converse(f)
+      await f.controller.rebalance(provider, 'new')
+      expect(f.activate, JSON.stringify(plan)).not.toHaveBeenCalled()
+      expect(f.decisions.filter(item => item.event === 'wait'), JSON.stringify(plan)).toEqual([])
+    }
+  })
+
+  it('moves a new session off a nearly-out account even while a cache is warm, since its limit error would drop it anyway', async () => {
+    for (const a of [{ session: hours(4), used: 96 }, { session: hours(4), weeklyUsed: 97 }]) {
+      const f = await started({}, { a, b: { session: hours(4) } })
+      await converse(f)
+      await f.controller.rebalance(provider, 'new', fresh)
+      expect(f.activate.mock.calls, JSON.stringify(a)).toEqual([[provider, 'b']])
+      expect(f.state.sticky[provider]).toBe('b')
+      expect(f.decisions.at(-1)).toMatchObject({ event: 'switch', from: 'Synthetic a', to: 'Synthetic b' })
+      expect(f.decisions.at(-1)?.reason).toBe('Synthetic a has under 5% left. Moved at a new session despite a warm prompt cache, since a limit error would drop it soon anyway.')
+      // B is now active with room; the warm cache keeps it there and A is never chosen back.
+      await converse(f, 'new', 'primary', 'b')
+      await f.controller.rebalance(provider, 'newer', fresh)
+      expect(f.activate).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('never moves mid-conversation on a nearly-out account while its cache is warm', async () => {
+    const f = await started({}, { a: { session: hours(4), used: 96 }, b: { session: hours(4) } })
+    await f.controller.rebalance(provider, 'busy', fresh)
+    f.activate.mockClear()
+    f.setActive('a')
+    await converse(f, 'busy')
+    // Even if OpenCode's evidence were wrong, a session this router already saw is not new.
+    await f.controller.rebalance(provider, 'busy', fresh)
+    expect(f.activate).not.toHaveBeenCalled()
+  })
+
+  it('keeps waiting at a new session while the warm account still has at least 5% left', async () => {
+    const f = await started({}, { a: { session: hours(4), used: 95 }, b: { session: hours(4) } })
+    await converse(f)
+    await f.controller.rebalance(provider, 'new', fresh)
+    expect(f.activate).not.toHaveBeenCalled()
+  })
+
+  it('stays on a nearly-out account when the other is nearly out too or its usage is unknown', async () => {
+    const f = await started({}, { a: { session: hours(4), used: 96 }, b: { session: hours(1), used: 98 } })
+    await converse(f)
+    await f.controller.rebalance(provider, 'new', fresh)
+    expect(f.activate).not.toHaveBeenCalled()
+    expect(f.decisions.at(-1)).toMatchObject({ event: 'keep', reason: 'Synthetic b has no room left either.' })
+    const g = await started({}, { a: { session: hours(4), used: 96 }, b: { session: hours(4) } })
+    delete g.state.usage[`${provider}:b`]
+    const usage = usageBy(g, { a: { session: hours(4), used: 96 } })
+    g.setMonitor(headers => (headers.get('authorization') ?? '').endsWith('-b-secret') ? new Response('down', { status: 500 }) : usage(headers))
+    await converse(g)
+    await g.controller.rebalance(provider, 'new', fresh)
+    expect(g.activate).not.toHaveBeenCalled()
+  })
+
+  it('does not treat stale usage as nearly out', async () => {
+    const f = await started({}, { a: { session: hours(4), used: 96 }, b: { session: hours(4) } })
+    f.advance(interval + 1)
+    f.state.activity = { [provider]: f.now() }
+    await f.controller.rebalance(provider, 'new', fresh)
+    expect(f.activate).not.toHaveBeenCalled()
+  })
+
+  it('keeps a warm cache when OpenCode does not confirm the session is new (a resumed session after a restart)', async () => {
+    for (const options of [undefined, { newSession: false }]) {
+      const f = await started({}, { a: { session: hours(4), used: 96 }, b: { session: hours(4) } })
+      await converse(f)
+      await f.controller.rebalance(provider, 'resumed', options)
+      expect(f.activate, JSON.stringify(options)).not.toHaveBeenCalled()
+    }
+  })
+
+  it('re-reads the clock after its awaits, so a window that resets meanwhile cancels a warm switch', async () => {
+    let reads = 0
+    const holder: { f?: Fixture } = {}
+    const g = await started({ readActivity: async () => { if (holder.f && ++reads === 1) holder.f.advance(minutes(3)); return undefined } }, { a: { session: minutes(2), used: 96 }, b: { session: hours(4) } })
+    holder.f = g
+    await converse(g)
+    await g.controller.rebalance(provider, 'new', fresh)
+    expect(reads).toBeGreaterThanOrEqual(1)
+    expect(g.activate).not.toHaveBeenCalled()
+  })
+
+  it('does not give up a warm cache for a target whose usage has no numbers', async () => {
+    const f = await started({}, { a: { session: hours(4), used: 96 }, b: { session: hours(4) } })
+    f.state.usage[`${provider}:b`] = snapshot(provider, 'b', { checkedAt: f.now() })
+    await converse(f)
+    await f.controller.rebalance(provider, 'new', fresh)
+    expect(f.activate).not.toHaveBeenCalled()
   })
 
   it('does nothing with sticky strategy, before initialization, after stop, or for a suspended router', async () => {

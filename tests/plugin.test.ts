@@ -5,7 +5,7 @@ import { Plugin } from '@opencode/plugin'
 import type { SessionHooks } from '@opencode/plugin/promise/session'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { defaultConfig, defaultStatePath, parseConfig } from '../src/config.js'
-import { accountRouter, createPluginHost } from '../src/index.js'
+import { accountRouter, createPluginHost, neverRan } from '../src/index.js'
 import { adapters } from '../src/providers/index.js'
 import type { ProviderConfig, ProviderID, RouterConfig, RouterState, StoredCredential } from '../src/types.js'
 
@@ -996,5 +996,18 @@ describe.each(providers)('%s smart routing through the plugin hooks', provider =
     await f.setup()
     await f.prompt()
     expect(f.activate).not.toHaveBeenCalled()
+  })
+})
+
+describe('new-session evidence for the near-limit switch', () => {
+  const tokens = (input = 0, output = 0, reasoning = 0) => ({ input, output, reasoning, cache: { read: 0, write: 0 } })
+  it('only a session that never finished a run and used no tokens counts as new', () => {
+    expect(neverRan({ tokens: tokens(), time: { created: 1, updated: 1 } })).toBe(true)
+    expect(neverRan({ tokens: tokens(), time: { created: 1, updated: 1, busy: 2 } })).toBe(true)
+    expect(neverRan({ tokens: tokens(), time: { created: 1, updated: 1, idle: 3 } })).toBe(false)
+    for (const used of [tokens(5), tokens(0, 2), tokens(0, 0, 1)]) expect(neverRan({ tokens: used, time: { created: 1, updated: 1 } })).toBe(false)
+  })
+  it('treats unknown or partial session shapes as not new', () => {
+    for (const value of [undefined, null, 1, 'x', {}, { tokens: tokens() }, { time: {} }, { tokens: null, time: {} }, { tokens: {}, time: {} }, { tokens: tokens(), time: null }]) expect(neverRan(value), JSON.stringify(value)).toBe(false)
   })
 })

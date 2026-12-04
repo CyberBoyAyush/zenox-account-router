@@ -31,6 +31,15 @@ export function describeError(error: unknown): string {
   } catch { return 'an unprintable error was thrown' }
 }
 
+/** Affirmative evidence that a session has never run: no finished execution and no tokens used. Unknown shapes count as not new. */
+export function neverRan(session: unknown): boolean {
+  if (typeof session !== 'object' || session === null || !('tokens' in session) || !('time' in session)) return false
+  const { tokens, time } = session
+  if (typeof tokens !== 'object' || tokens === null || typeof time !== 'object' || time === null) return false
+  const counts = ['input', 'output', 'reasoning'].map(key => (tokens as Record<string, unknown>)[key])
+  return counts.every(value => value === 0) && (time as Record<string, unknown>).idle === undefined
+}
+
 interface Pool {
   controller: RouterController
   hosts: Map<symbol, RouterHost>
@@ -302,7 +311,7 @@ export const accountRouter: Plugin.Plugin = {
           await controller.initialize(session.model.providerID)
           await controller.reclaim(session.model.providerID)
           // Every prompt is a chance to move to the best account; it only happens when no prompt cache would be lost.
-          await controller.rebalance(session.model.providerID, event.sessionID)
+          await controller.rebalance(session.model.providerID, event.sessionID, { newSession: neverRan(session) })
         }
       })))
       registrations.push(await ctx.session.hook('http.request', event => safely('http.request')(() => controller.onRequest(event, event.request))))
