@@ -32,7 +32,7 @@ It works for **Anthropic** (Claude Pro, Max, Team) and **OpenAI** (ChatGPT Plus,
 ## What it does
 
 - **Uses the allowance that expires first.** Once the prompt cache has expired anyway (no request for 5 minutes on Claude, 30 minutes on ChatGPT, or whatever `cache.ttl` you set in OpenCode), the next prompt moves to the account whose 5-hour window resets soonest. Allowance that resets unused is wasted, so it drains that one first.
-- **Never breaks a warm cache.** While any conversation's cache is still warm, it stays put. A new thread started next to a busy one waits too.
+- **Never breaks a warm cache.** While any conversation's cache is still warm, it stays put. A new thread started next to a busy one waits too. The one exception: when the account has under 5% left, a new thread moves to an account with room, because the coming limit error would drop the cache anyway.
 - **Explains itself.** Every decision, which account each session used, every usage check and every rejected request goes to a local log file you can read with `npx zenox-account-router logs`.
 - **Mid-conversation, only switches when an account is really out.** Short rate limits, model or plan restrictions, login errors, server errors and failed background title requests are left to OpenCode's normal retries.
 - **Uses the paid key last.** Your API key is only touched when every subscription you picked is confirmed out, you turned paid fallback on, and the model is on your allowlist. When a subscription is usable again, the next prompt moves back to it.
@@ -198,7 +198,7 @@ The router reads each selected account's 5-hour and weekly usage straight from A
 
 - It checks about once every **10 minutes while you're working**, never per message, and not at all when you're idle.
 - It backs off on errors and respects `Retry-After`.
-- Mid-conversation, usage numbers never trigger a switch on their own. Only a real quota error from a real request does. Usage numbers only steer the choice at a quiet prompt.
+- Mid-conversation, usage numbers never trigger a switch on their own. Only a real quota error from a real request does. Usage numbers only steer the choice at a quiet prompt, or at a new session when the account has under 5% left.
 - At the first prompt after a quiet period it brings usage up to date (waiting at most 4 seconds). If an idle account's token expired, OpenCode refreshes it at most once per polling interval.
 
 ## Logs
@@ -219,7 +219,7 @@ Each line is `local time | level | provider | event | accounts | what happened a
 2026-11-03 22:41:05.902 +05:30 | INFO  | anthropic | USAGE | Claude Team | 5-hour 2% (resets in 1h 42m) · Weekly 22% (resets in 3d 23h)
 2026-11-03 22:41:06.010 +05:30 | INFO  | anthropic | SWITCH | Claude OAuth • Vranda → Claude Team | Claude Team's 5-hour window resets in 1h 42m, Claude OAuth • Vranda's in 3h 42m; use the allowance that expires first.
 2026-11-03 22:41:07.344 +05:30 | INFO  | anthropic | USE | Claude Team | Session ses_8f2c… (claude-opus-5-5).
-2026-11-03 22:43:40.118 +05:30 | INFO  | anthropic | WAIT | Claude Team | New session, but a conversation used this account 2m ago; switching now would drop its prompt cache.
+2026-11-03 23:52:40.118 +05:30 | INFO  | anthropic | WAIT | Claude Team → Claude OAuth • Vranda | New session: moving to Claude OAuth • Vranda would help, but a conversation used Claude Team 2m ago, so it waits until that prompt cache goes cold. Why move: Claude OAuth • Vranda's 5-hour window resets in 52m, Claude Team's in 1h 31m; use the allowance that expires first.
 2026-11-04 00:15:02.701 +05:30 | WARN  | anthropic | QUOTA | Claude Team | Claude Team was rejected because its allowance is used up (HTTP 429, resets in 1h 20m). Looking for another account.
 2026-11-04 00:15:02.771 +05:30 | INFO  | anthropic | FAILOVER | Claude Team → Claude OAuth • Vranda | Claude Team hit its limit (back in 1h 20m).
 ```
@@ -232,7 +232,7 @@ Each line is `local time | level | provider | event | accounts | what happened a
 | `USAGE` | Result of every usage check per account; failed checks are warnings with the retry time. |
 | `USE` | Which account a session's conversation requests went to (first request, and whenever it changes). A warning means a request could not be matched to a selected account. |
 | `START` / `PAUSE` | The account the router started on, or why it is standing aside. |
-| `SWITCH` / `KEEP` / `WAIT` | Smart routing at a prompt: moved, checked and stayed, or waited because another conversation's cache is warm. |
+| `SWITCH` / `KEEP` / `WAIT` | Smart routing at a prompt: moved, checked and stayed, or (at a new session) held back from a better account because another conversation's cache is warm. |
 | `QUOTA` / `IGNORED` | How a failed request was classified: real allowance exhaustion, or a rate limit, plan restriction, sign-in or server error that is left to OpenCode. |
 | `FAILOVER` / `NO-SWITCH` | Moved to another account after a quota rejection, or could not, with the reason for every other account. |
 | `RECLAIM` | Left the paid key for a usable subscription. |

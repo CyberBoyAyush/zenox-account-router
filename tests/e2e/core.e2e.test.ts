@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { RouterController } from '../../src/controller.js'
 import { RouterRpc } from '../../src/rpc.js'
 import type { ProviderID } from '../../src/types.js'
 import { blockedSockets, key, MODELS, modelRestriction, oauth, start, success, transient, usage, weeklyQuota } from './harness.js'
@@ -378,16 +379,31 @@ describe.each(providers)('%s smart routing through real OpenCode core', provider
     expect(harness.primaries(provider).map(call => call.authorization)).toEqual([bearer('cred_b'), bearer('cred_b'), bearer('cred_b')])
     expect(await harness.active(provider)).toBe('cred_b')
     const logPath = join(dirname(harness.statePath), 'account-router.log')
-    await expect.poll(async () => readFile(logPath, 'utf8')).toMatch(/WAIT/)
+    await expect.poll(async () => (await readFile(logPath, 'utf8')).match(/\| USE \|/g)?.length ?? 0).toBeGreaterThanOrEqual(2)
     const log = await readFile(logPath, 'utf8')
     expect(log).toMatch(new RegExp(`\\| INFO  \\| ${provider} \\| SWITCH \\| Synthetic cred_a → Synthetic cred_b \\| Synthetic cred_b's 5-hour window resets in 1h 42m, Synthetic cred_a's in 3h 42m`))
-    expect(log).toMatch(new RegExp(`\\| INFO  \\| ${provider} \\| WAIT \\| Synthetic cred_b \\| New session, but a conversation used this account moments ago`))
+    expect(log.match(/\| SWITCH \|/g)).toHaveLength(1)
+    // Usage checked minutes ago still shows B as best, so waiting holds nothing back and is not logged.
+    expect(log).not.toMatch(/\| WAIT \|/)
     // Which account served each conversation, the detected cache window, and usage checks are all on record.
     expect(log).toMatch(new RegExp(`\\| ${provider} \\| USE \\| Synthetic cred_b \\| Session ses_\\S+ \\(${MODELS[provider]}\\)\\.`))
     expect(log).toContain(`| ${provider} | CACHE | - | Prompt cache counts as warm for ${provider === 'anthropic' ? '5m' : '30m'} after a conversation request (${provider === 'anthropic' ? 'Anthropic' : 'OpenAI'} default; OpenCode sends no cache.ttl).`)
     expect(log).toMatch(new RegExp(`\\| ${provider} \\| USAGE \\| Synthetic cred_a \\| 5-hour 14% \\(resets in 3h 4[12]m\\)`))
     expect(log).toMatch(/\| router \| LOADED \| - \| Router \S+ started \(strategy smart/)
     expect(log).not.toMatch(/access-|refresh-/)
+  }, 60_000)
+
+  it('tells the router a session is new only before its first run, from the real session record', async () => {
+    harness = await start({ router: { [provider]: { accountIDs: ['cred_a', 'cred_b'] } }, credentials: { [provider]: [oauth(provider, 'cred_b'), oauth(provider, 'cred_a')] } })
+    harness.respond(windows(() => 222))
+    const spy = vi.spyOn(RouterController.prototype, 'rebalance')
+    try {
+      const first = await harness.run(provider)
+      await harness.run(provider, 'again', first.sessionID)
+      const second = await harness.run(provider, 'another thread')
+      const calls = spy.mock.calls.map(([, sessionID, options]) => [sessionID, options?.newSession])
+      expect(calls).toEqual([[first.sessionID, true], [first.sessionID, false], [second.sessionID, true]])
+    } finally { spy.mockRestore() }
   }, 60_000)
 
   it('detects a 1-hour cache.ttl from the real OpenCode config and logs it', async () => {

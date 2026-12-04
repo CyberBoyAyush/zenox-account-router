@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { emptyState } from './config.js'
 import { cleanLabel, describeUsage, duration } from './display.js'
-import { chooseInitial, DEFAULT_CACHE_WINDOW_MS, planRebalance, usageBlocks } from './policy.js'
+import { chooseInitial, DEFAULT_CACHE_WINDOW_MS, planRebalance, standing, usageBlocks } from './policy.js'
+import type { RebalancePlan } from './policy.js'
 import { adapters } from './providers/index.js'
 import { readBoundedJson } from './providers/shared.js'
 import type { Account, Fetch, ProviderAdapter, ProviderConfig, ProviderID, QuotaEvidence, RouterConfig, RouterDecision, RouterHost, RouterState, StoredCredential, UsageSnapshot } from './types.js'
@@ -84,6 +85,22 @@ export class RouterController {
     this.persist = options.persist ?? (async () => {})
     this.log = options.log ?? (() => {})
     this.readActivity = options.readActivity ?? (async () => undefined)
+    this.forgetRemovedAccounts()
+  }
+
+  /**
+   * Usage of accounts no longer in the config would only linger in the state file. Cooldowns stay until they
+   * expire (`prune`), so an account removed and re-added meanwhile is still known to be out.
+   */
+  private forgetRemovedAccounts(): void {
+    const known = (key: string): boolean => {
+      const split = key.indexOf(':')
+      const provider = providerID(key.slice(0, Math.max(split, 0)))
+      const settings = provider && this.config.providers[provider]
+      const id = key.slice(split + 1)
+      return !!settings && (settings.accountIDs.includes(id) || settings.apiKeyAccountID === id)
+    }
+    for (const key of Object.keys(this.state.usage)) if (!known(key)) delete this.state.usage[key]
   }
 
   private record(decision: Omit<RouterDecision, 'at'>): void {
@@ -470,10 +487,11 @@ export class RouterController {
    * Smart routing, called at every prompt boundary before that prompt's requests are built. Switching
    * drops the provider prompt cache, so it only happens when no conversation request has gone out on
    * this provider for `cacheWindowMs` (a new session after a break, or work resuming after idling), or
-   * when the active account is already out of allowance and its cache is lost anyway. Mid-conversation,
-   * failover in `onRetry` stays the only way accounts change.
+   * when the active account is already out of allowance and its cache is lost anyway. Best-effort exception:
+   * a session that has never run (`newSession`, evidence from OpenCode) may leave a nearly-out account.
+   * Mid-conversation, failover in `onRetry` stays the only way accounts change.
    */
-  async rebalance(provider: ProviderID, sessionID?: string): Promise<void> {
+  async rebalance(provider: ProviderID, sessionID?: string, options: { newSession?: boolean } = {}): Promise<void> {
     const settings = this.config.providers[provider]
     if (!settings || this.config.strategy !== 'smart' || !this.initialized.has(provider) || this.suspended.has(provider) || this.abort.signal.aborted) return
     const firstPrompt = sessionID !== undefined && !this.sessions.has(sessionID)
@@ -482,13 +500,14 @@ export class RouterController {
       while (this.sessions.size > 1000) this.sessions.delete(this.sessions.values().next().value!)
     }
     const pending = this.rebalancing.get(provider)
+    // Joining a running check drops this prompt's new-session chance; the router then simply stays put.
     if (pending) return pending
-    const operation = this.evaluate(provider, settings, firstPrompt).catch(() => undefined).finally(() => this.rebalancing.delete(provider))
+    const operation = this.evaluate(provider, settings, firstPrompt, firstPrompt && options.newSession === true).catch(() => undefined).finally(() => this.rebalancing.delete(provider))
     this.rebalancing.set(provider, operation)
     return operation
   }
 
-  private async evaluate(provider: ProviderID, settings: ProviderConfig, firstPrompt: boolean): Promise<void> {
+  private async evaluate(provider: ProviderID, settings: ProviderConfig, firstPrompt: boolean, newSession: boolean): Promise<void> {
     const accounts = await this.host.listAccounts()
     const active = accounts.find(account => account.provider === provider && account.active)
     // The paid key is reclaim's job; unselected or signed-out accounts are left alone.
@@ -496,34 +515,64 @@ export class RouterController {
     const window = this.cacheWindow(provider).ms
     let quiet = await this.quietFor(provider, false)
     if (quiet >= window) quiet = await this.quietFor(provider, true)
-    const exhausted = this.blocked(provider, active.id, this.now())
-    if (quiet < window && !exhausted) {
+    const started = this.now()
+    const exhausted = this.blocked(provider, active.id, started)
+    // A session that never ran may leave a nearly-out account despite a warm cache: its coming limit error drops that cache anyway.
+    const nearlyOut = newSession && !exhausted && this.nearlyOut(provider, active.id, started)
+    if (quiet < window && !exhausted && !nearlyOut) {
+      if (!firstPrompt) return
+      // Only worth a line when waiting actually holds back a better account.
+      const plan = this.plan(provider, settings, active, accounts, started, false)
+      if (!plan.accountID) return
       const ago = duration(quiet) === 'now' ? 'moments ago' : `${duration(quiet)} ago`
-      if (firstPrompt) this.record({ provider, event: 'wait', from: this.label(provider, active.id, accounts), reason: `New session, but a conversation used this account ${ago}; switching now would drop its prompt cache.` })
+      const from = this.label(provider, active.id, accounts)
+      const to = this.label(provider, plan.accountID, accounts)
+      this.record({ provider, event: 'wait', from, to, reason: `New session: moving to ${to} would help, but a conversation used ${from} ${ago}, so it waits until that prompt cache goes cold. Why move: ${plan.reason}` })
       return
     }
     await this.within(this.prepare(provider, settings), PREPARE_TIMEOUT_MS)
     await this.serial(async () => {
       if (this.abort.signal.aborted) return
-      const now = this.now()
       const latest = await this.host.listAccounts()
       const current = latest.find(account => account.provider === provider && account.active)
       if (current?.id !== active.id || current.method !== 'oauth') return
-      const blocked = this.blocked(provider, current.id, now)
       // A conversation (here or in another router process) may have started while usage was being refreshed.
-      if (!blocked && (await this.quietFor(provider, true)) < window) return
-      const labeled = (account: Account): Account => ({ ...account, label: this.label(provider, account.id, latest) })
-      const candidates = this.selected(provider, latest).filter(account => account.method === 'oauth' && !account.needsAuth && account.id !== current.id && !this.blocked(provider, account.id, now))
-      const plan = planRebalance(settings, labeled(current), candidates.map(labeled), Object.values(this.state.usage), now, { maxAge: this.config.pollIntervalMs, currentBlocked: blocked })
+      const quietNow = await this.quietFor(provider, true)
+      // Sampled after every await, so a window that reset or usage that went stale meanwhile is seen.
+      const now = this.now()
+      const blocked = this.blocked(provider, current.id, now)
+      const warm = !blocked && quietNow < window
+      // Fresh usage must still show the account nearly out before a warm cache is given up.
+      if (warm && !(nearlyOut && this.nearlyOut(provider, current.id, now))) return
+      const plan = this.plan(provider, settings, current, latest, now, blocked)
+      // Giving up a warm cache needs real numbers for the target, not an empty snapshot that reads as full room.
+      if (warm && plan.accountID && !this.measured(provider, plan.accountID)) return
       if (!plan.accountID) {
         this.record({ provider, event: 'keep', from: this.label(provider, current.id, latest), reason: plan.reason })
         return
       }
       await this.host.activate(provider, plan.accountID)
       this.state.sticky[provider] = plan.accountID
-      this.record({ provider, event: 'switch', from: this.label(provider, current.id, latest), to: this.label(provider, plan.accountID, latest), reason: plan.reason })
+      const reason = warm ? `${plan.reason} Moved at a new session despite a warm prompt cache, since a limit error would drop it soon anyway.` : plan.reason
+      this.record({ provider, event: 'switch', from: this.label(provider, current.id, latest), to: this.label(provider, plan.accountID, latest), reason })
       await this.save()
     })
+  }
+
+  private plan(provider: ProviderID, settings: ProviderConfig, current: Account, accounts: Account[], now: number, blocked: boolean): RebalancePlan {
+    const labeled = (account: Account): Account => ({ ...account, label: this.label(provider, account.id, accounts) })
+    const candidates = this.selected(provider, accounts).filter(account => account.method === 'oauth' && !account.needsAuth && account.id !== current.id && !this.blocked(provider, account.id, now))
+    return planRebalance(settings, labeled(current), candidates.map(labeled), Object.values(this.state.usage), now, { maxAge: this.config.pollIntervalMs, currentBlocked: blocked })
+  }
+
+  private measured(provider: ProviderID, id: string): boolean {
+    return this.state.usage[`${provider}:${id}`]?.windows.some(window => !window.model && typeof window.usedPercent === 'number') === true
+  }
+
+  /** Fresh usage shows the account still allowed but with under HEADROOM_PERCENT left in some window. */
+  private nearlyOut(provider: ProviderID, id: string, now: number): boolean {
+    const value = standing(this.state.usage[`${provider}:${id}`], now, this.config.pollIntervalMs)
+    return value.fresh && !value.blocked && !value.headroom
   }
 
   /** Brings usage up to date for a quiet-moment decision; idle accounts' expired tokens are refreshed by OpenCode at most once per poll interval. */

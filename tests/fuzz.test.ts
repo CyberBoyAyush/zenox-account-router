@@ -248,18 +248,21 @@ describe('smart routing invariants', () => {
     }), { numRuns: 3000 })
   })
 
-  it.each(providers)('%s: under random prompts and traffic, a smart switch only happens once every conversation cache has gone quiet', async provider => {
+  it.each(providers)('%s: under random prompts and traffic, a smart switch only happens once every conversation cache has gone quiet, or at a new session on a nearly-out account', async provider => {
     let smartSwitches = 0
-    type Step = { type: 'prompt'; session: number } | { type: 'traffic'; session: number; kind: RequestScope['kind'] } | { type: 'advance'; ms: number } | { type: 'usage'; a: number; b: number }
+    let warmSwitches = 0
+    type Step = { type: 'prompt'; session: number; fresh: boolean } | { type: 'traffic'; session: number; kind: RequestScope['kind'] } | { type: 'advance'; ms: number } | { type: 'usage'; a: number; b: number; aUsed: number; bUsed: number }
+    const usedArb: fc.Arbitrary<number> = fc.constantFrom(20, 20, 94, 95, 96, 99)
     const step: fc.Arbitrary<Step> = fc.oneof(
-      fc.record({ type: fc.constant('prompt' as const), session: fc.integer({ min: 0, max: 3 }) }),
-      fc.record({ type: fc.constant('traffic' as const), session: fc.integer({ min: 0, max: 3 }), kind: fc.constantFrom('primary' as const, 'compaction' as const, 'title' as const, 'generate' as const) }),
+      fc.record({ type: fc.constant('prompt' as const), session: fc.integer({ min: 0, max: 5 }), fresh: fc.boolean() }),
+      fc.record({ type: fc.constant('traffic' as const), session: fc.integer({ min: 0, max: 5 }), kind: fc.constantFrom('primary' as const, 'compaction' as const, 'title' as const, 'generate' as const) }),
       fc.record({ type: fc.constant('advance' as const), ms: fc.integer({ min: 0, max: 2_400_000 }) }),
-      fc.record({ type: fc.constant('usage' as const), a: fc.integer({ min: 1, max: 300 }), b: fc.integer({ min: 1, max: 300 }) }),
+      fc.record({ type: fc.constant('usage' as const), a: fc.integer({ min: 1, max: 300 }), b: fc.integer({ min: 1, max: 300 }), aUsed: usedArb, bUsed: usedArb }),
     )
-    await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 30 }), async steps => {
+    await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 30 }), usedArb, usedArb, async (steps, aUsed, bUsed) => {
       let clock = now
-      let resets = { a: 200, b: 60 }
+      let resets = { a: 200, b: 60, aUsed, bUsed }
+      const prompted = new Set<string>()
       const values = (['a', 'b', 'key'] as const).map(id => id === 'key' ? { id, provider, label: id, method: 'key' as const, active: false, key: `fuzz-key-${provider}` } : credential(provider, id))
       const accounts: Account[] = values.map(({ id, label, method, active }) => ({ id, provider, label, method, active }))
       const activations: string[] = []
@@ -271,10 +274,11 @@ describe('smart routing invariants', () => {
       const fetch: typeof globalThis.fetch = async (_input, init) => {
         const auth = new Headers(init?.headers).get('authorization') ?? ''
         const minutes = auth.endsWith('-a') ? resets.a : resets.b
+        const used = auth.endsWith('-a') ? resets.aUsed : resets.bUsed
         const reset = clock + minutes * 60_000
         return Response.json(provider === 'anthropic'
-          ? { five_hour: { utilization: 20, resets_at: new Date(reset).toISOString() }, seven_day: { utilization: 30, resets_at: new Date(clock + 604_800_000).toISOString() } }
-          : { rate_limit: { allowed: true, primary_window: { used_percent: 20, limit_window_seconds: 18_000, reset_at: reset / 1000 }, secondary_window: { used_percent: 30, limit_window_seconds: 604_800, reset_at: (clock + 604_800_000) / 1000 } } })
+          ? { five_hour: { utilization: used, resets_at: new Date(reset).toISOString() }, seven_day: { utilization: 30, resets_at: new Date(clock + 604_800_000).toISOString() } }
+          : { rate_limit: { allowed: true, primary_window: { used_percent: used, limit_window_seconds: 18_000, reset_at: reset / 1000 }, secondary_window: { used_percent: 30, limit_window_seconds: 604_800, reset_at: (clock + 604_800_000) / 1000 } } })
       }
       const config = parseConfig({ version: 1, providers: { [provider]: { accountIDs: ['a', 'b'], allowPaidFallback: true, apiKeyAccountID: 'key', apiKeyModels: ['model'] } } })
       const controller = new RouterController({ config, host, state: emptyState(), now: () => clock, fetch })
@@ -283,7 +287,7 @@ describe('smart routing invariants', () => {
         await controller.initialize(provider)
         for (const item of steps) {
           if (item.type === 'advance') { clock += item.ms; continue }
-          if (item.type === 'usage') { resets = { a: item.a, b: item.b }; continue }
+          if (item.type === 'usage') { resets = { a: item.a, b: item.b, aUsed: item.aUsed, bUsed: item.bUsed }; continue }
           if (item.type === 'traffic') {
             const active = accounts.find(account => account.active)!
             const value = values.find(entry => entry.id === active.id)!
@@ -296,15 +300,31 @@ describe('smart routing invariants', () => {
             continue
           }
           const before = activations.length
-          await controller.rebalance(provider, `s${item.session}`)
+          const from = accounts.find(account => account.active)!.id
+          const session = `s${item.session}`
+          const firstPrompt = !prompted.has(session)
+          prompted.add(session)
+          await controller.rebalance(provider, session, { newSession: item.fresh })
           if (activations.length > before) {
             smartSwitches++
-            expect(clock - lastConversation).toBeGreaterThanOrEqual(DEFAULT_CACHE_WINDOW_MS[provider])
-            expect(['a', 'b']).toContain(activations.at(-1))
+            const to = activations.at(-1)!
+            expect(['a', 'b']).toContain(to)
+            const fresh = (id: string) => standing(controller.state.usage[`${provider}:${id}`], clock)
+            if (clock - lastConversation < DEFAULT_CACHE_WINDOW_MS[provider]) {
+              // A warm cache is only given up at a session that never ran, off a nearly-out account, onto one with room.
+              warmSwitches++
+              expect(firstPrompt && item.fresh).toBe(true)
+              expect(fresh(from)).toMatchObject({ fresh: true, blocked: false, headroom: false })
+              expect(fresh(to)).toMatchObject({ fresh: true, headroom: true })
+            }
+            // Never straight back: the account just left has no room, or the one moved to wins on the same evidence.
+            const back = planRebalance(config.providers[provider]!, { ...accounts.find(account => account.id === to)!, active: true }, [accounts.find(account => account.id === from)!], Object.values(controller.state.usage), clock)
+            expect(back.kind).toBe('keep')
           }
         }
       } finally { controller.stop() }
-    }), { numRuns: 200 })
+    }), { numRuns: 400 })
     expect(smartSwitches).toBeGreaterThan(20)
+    expect(warmSwitches).toBeGreaterThan(0)
   })
 })
