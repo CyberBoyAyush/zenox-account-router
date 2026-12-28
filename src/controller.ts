@@ -197,7 +197,11 @@ export class RouterController {
         }
         this.health.set(key, { unavailable, renewAt, expiresAt })
         const usage = this.state.usage[key]
-        if (previous?.unavailable && !unavailable && (usage?.status === 'needs-auth' || usage?.status === 'expired')) {
+        if (!unavailable && usage?.status === 'expired') {
+          // Expiry is local: no usage request was made, even if the CLI just saved it.
+          usage.status = 'unavailable'
+          usage.retryAt ??= 0
+        } else if (previous?.unavailable && !unavailable && usage?.status === 'needs-auth') {
           // Drop the obsolete login warning, but retain any upstream usage backoff.
           usage.status = 'unavailable'
           usage.retryAt = Math.max(usage.retryAt ?? 0, usage.checkedAt + 60_000)

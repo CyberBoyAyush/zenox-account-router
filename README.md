@@ -139,6 +139,8 @@ npx zenox-account-router dry-run            # which account it would use, why, a
 npx zenox-account-router logs               # the newest decision-log lines (add -n 200 for more)
 ```
 
+`status --refresh` and `dry-run --refresh` ask the installed OpenCode router to renew expiring logins, including standby accounts, before checking usage. This works while idle, without sending a prompt. If the plugin is unavailable, the CLI still checks usable accounts.
+
 Every command accepts `--json`, `--config <path>` and `--server <url>`. Output is coloured in a terminal; set `NO_COLOR=1` to turn that off. `--json` never contacts OpenCode or the providers unless you also pass `--refresh`, and no command ever switches accounts.
 
 ## Configuration

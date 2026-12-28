@@ -320,8 +320,8 @@ export const accountRouter: Plugin.Plugin = {
       registrations.push(await ctx.rpc.register(RouterRpc, {
         status: async input => {
           const refresh = typeof input === 'object' && input !== null && 'refresh' in input && input.refresh === true
-          // Due checks only: monitoring still respects the polling interval and backoff.
-          if (refresh) await within(Promise.all(PROVIDERS.filter(provider => config.providers[provider]).map(provider => controller.refresh(provider))), 8_000)
+          // A manual check must resolve idle logins even when usage is fresh or backing off.
+          if (refresh) await within(Promise.all(PROVIDERS.filter(provider => config.providers[provider]).map(provider => controller.refresh(provider, 'verify'))), 8_000)
           let accounts: Account[] | undefined
           try { accounts = await host.listAccounts() } catch { accounts = undefined }
           const cacheWindows = Object.fromEntries(PROVIDERS.filter(provider => config.providers[provider]).map(provider => [provider, controller.cacheWindow(provider).ms]))

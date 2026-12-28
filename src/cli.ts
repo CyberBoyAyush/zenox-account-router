@@ -9,7 +9,7 @@ import type { Line } from './report.js'
 import { createCredentialSource } from './opencode.js'
 import { runSetup } from './setup.js'
 import { ansiPaint, colorEnabled } from './style.js'
-import { PROVIDERS } from './types.js'
+import { EXPIRY_MARGIN_MS, PROVIDERS } from './types.js'
 import type { Account, CredentialSource, ProviderConfig, ProviderID, RouterState, RoutingStrategy, UsageSnapshot } from './types.js'
 
 interface CLIArguments {
@@ -86,27 +86,41 @@ export async function runCLI(args = process.argv.slice(2), dependencies: { sourc
   if (!config) throw new Error('Router configuration not found. Run setup first.')
   const statePath = defaultStatePath(configPath)
   if (resolve(configPath) === resolve(statePath)) throw new Error('Router configuration and state paths must differ.')
+  const clock = dependencies.now ?? Date.now
+  const selected = PROVIDERS.filter(provider => config.providers[provider])
+  const readSelected = async () => Promise.all(selected.map(async provider => ({
+    provider,
+    credentials: (await source.readCredentials(provider)).filter(value =>
+      value.method === 'oauth' && config.providers[provider]!.accountIDs.includes(value.id)),
+  })))
+  let groups = options.refresh ? await readSelected() : []
+  if (source.refreshLogins && groups.some(group => group.credentials.some(value =>
+    value.expiresAt !== undefined && value.expiresAt <= clock() + EXPIRY_MARGIN_MS))) {
+    // Only OpenCode owns token rotation. A missing plugin must not block healthy accounts.
+    await source.refreshLogins(config).catch(() => undefined)
+    groups = await readSelected()
+  }
+  // The plugin may have written fresh usage or backoff while resolving the logins.
   const state = await readState(statePath)
-  const now = (dependencies.now ?? Date.now)()
+  const now = clock()
   const notes: Line[] = []
   if (options.refresh) {
     const { adapters } = await import('./providers/index.js')
     let checked = 0, recent = 0
-    for (const provider of PROVIDERS) {
-      const settings = config.providers[provider]
-      if (!settings) continue
-      const credentials = await source.readCredentials(provider)
+    for (const { provider, credentials } of groups) {
       for (const credential of credentials) {
-        if (credential.method !== 'oauth' || !settings.accountIDs.includes(credential.id)) continue
         const previous = state.usage[`${provider}:${credential.id}`]
         // An explicit refresh skips the polling interval but never hammers the usage endpoints or ignores backoff.
-        if (previous && (now - previous.checkedAt < MIN_REFRESH_MS || (previous.retryAt ?? 0) > now)) { recent++; continue }
+        if (previous && ((previous.status !== 'expired' && now - previous.checkedAt < MIN_REFRESH_MS) || (previous.retryAt ?? 0) > now)) { recent++; continue }
         const usage = await adapters[provider].readUsage(credential, { now, fetch: dependencies.fetch ?? globalThis.fetch, signal: AbortSignal.timeout(15_000) })
         state.usage[`${provider}:${credential.id}`] = usage
         checked++
       }
     }
-    await saveState(state, statePath)
+    if (checked) await saveState(state, statePath)
+    if (groups.some(({ credentials }) => credentials.some(value => value.expiresAt !== undefined && value.expiresAt <= now))) {
+      notes.push([{ text: 'Login still expired. Check the router plugin in OpenCode or reconnect the account.', tone: 'warn' }])
+    }
     notes.push([{ text: `Refreshed ${checked} account${checked === 1 ? '' : 's'}${recent ? `; ${recent} checked under a minute ago or backing off` : ''}. No account was switched.`, tone: 'faint' }])
   }
   // Human output asks OpenCode which account is really active (local, no secrets); JSON stays fully offline.
