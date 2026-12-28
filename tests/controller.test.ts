@@ -666,6 +666,92 @@ describe.each(providers)('%s quota-driven routing with actual provider adapters'
 })
 
 describe.each(providers)('%s monitoring scheduling', provider => {
+  it('renews staggered standby logins at the five-minute boundary without polling usage early or switching', async () => {
+    const f = fixture(provider, { cold: true, settings: { accountIDs: ['a', 'b', 'c'] } })
+    f.credentials[1]!.expiresAt = epoch + 360_000
+    f.credentials[2]!.expiresAt = epoch + 420_000
+    await f.controller.initialize(provider)
+    f.advance(59_999)
+    await f.controller.tick()
+    expect(f.readCredentials).toHaveBeenCalledTimes(1)
+    f.advance(1)
+    f.credentials[1]!.expiresAt = epoch + 3_600_000
+    await Promise.all([f.controller.tick(), f.controller.tick(), f.controller.rebalance(provider, 'prompt')])
+    expect(f.readCredentials).toHaveBeenCalledTimes(2)
+    expect(f.readCredentials).toHaveBeenLastCalledWith(provider, { refresh: true })
+    f.advance(60_000)
+    f.credentials[2]!.expiresAt = epoch + 3_600_000
+    await f.controller.tick()
+    expect(f.readCredentials).toHaveBeenCalledTimes(3)
+    expect(f.readCredentials).toHaveBeenLastCalledWith(provider, { refresh: true })
+    expect(f.fetch).toHaveBeenCalledTimes(3)
+    expect(f.activate).not.toHaveBeenCalled()
+  })
+
+  it.each(['smart', 'sticky'] as const)('recovers on the next %s prompt after a timer finds a broken active login, even with a warm cache', async strategy => {
+    const f = fixture(provider, { cold: true, strategy, idleTimeoutMs: 1_800_000 })
+    f.credentials[0]!.expiresAt = epoch + 360_000
+    await f.controller.initialize(provider)
+    await converse(f)
+    f.advance(60_000)
+    f.credentials[0]!.needsAuth = true
+    await f.controller.tick()
+    expect(f.activate).not.toHaveBeenCalled()
+    expect(f.state.usage[`${provider}:a`]?.status).toBe('needs-auth')
+    await Promise.all(['one', 'two', 'three'].map(id => f.controller.rebalance(provider, id)))
+    expect(f.activate.mock.calls).toEqual([[provider, 'b']])
+    expect(f.decisions.at(-1)).toMatchObject({ event: 'failover', from: 'Synthetic a', to: 'Synthetic b' })
+    expect(f.state.cooldowns).toEqual({})
+    expect(JSON.stringify([f.state, f.decisions])).not.toContain('-secret')
+    f.credentials[0]!.needsAuth = false
+    f.credentials[0]!.expiresAt = epoch + 3_600_000
+    f.advance(interval)
+    await f.controller.tick()
+    expect(f.state.usage[`${provider}:a`]?.status).toBe('ok')
+    expect(f.activate).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['unknown', 'unmeasured', 'stale', 'exhausted', 'broken', 'cooldown', 'unselected'] as const)('never uses a paid key or a %s backup on login failure', async kind => {
+    const f = fixture(provider, { cold: true })
+    f.credentials[0]!.needsAuth = true
+    if (kind === 'unknown') f.setMonitor(() => new Response('', { status: 503 }))
+    if (kind === 'unmeasured') f.state.usage[`${provider}:b`] = snapshot(provider, 'b')
+    if (kind === 'stale') f.state.usage[`${provider}:b`] = snapshot(provider, 'b', { allowed: true, checkedAt: epoch - interval - 1, retryAt: epoch + interval })
+    if (kind === 'exhausted') f.setMonitor(() => Response.json(monitorBody(provider, epoch, 100)))
+    if (kind === 'broken') f.credentials[1]!.needsAuth = true
+    if (kind === 'cooldown') f.state.cooldowns[`${provider}:b`] = { until: epoch + interval, confirmedAt: epoch }
+    if (kind === 'unselected') f.accounts.splice(1, 1)
+    await f.controller.initialize(provider)
+    await f.controller.rebalance(provider)
+    expect(f.activate).not.toHaveBeenCalled()
+    expect(f.decisions.at(-1)?.event).toBe('no-switch')
+  })
+
+  it.each([401, 403, 429, 500])('a usage-only %i does not prove a broken login', async status => {
+    const f = fixture(provider, { cold: true })
+    f.setMonitor(headers => headers.get('authorization')?.endsWith('-a-secret') ? new Response('', { status }) : Response.json(monitorBody(provider, epoch)))
+    await f.controller.initialize(provider)
+    await f.controller.rebalance(provider)
+    expect(f.activate).not.toHaveBeenCalled()
+    expect(f.state.cooldowns).toEqual({})
+  })
+
+  it('checks credentials despite fresh persisted usage, and respects a manual change during recovery', async () => {
+    const f = fixture(provider)
+    f.state.usage[`${provider}:b`]!.allowed = true
+    f.credentials[0]!.needsAuth = true
+    await f.controller.initialize(provider)
+    expect(f.readCredentials).toHaveBeenCalledTimes(1)
+    expect(f.fetch).not.toHaveBeenCalled()
+    f.listAccounts.mockImplementationOnce(async () => {
+      const previous = structuredClone(f.accounts)
+      f.setActive('outside')
+      return previous
+    })
+    await f.controller.rebalance(provider)
+    expect(f.activate).not.toHaveBeenCalled()
+  })
+
   it('single-flights concurrent refreshes and polls OAuth only every ten minutes', async () => {
     const f = fixture(provider, { cold: true })
     let release: (() => void) | undefined
@@ -817,7 +903,7 @@ describe.each(providers)('%s credential read discipline under unattributable tra
     f.advance(1_000)
     for (let index = 0; index < 10; index++) await f.controller.onRequest({ ...f.scope, sessionID: `t${index}` }, unknown())
     expect(f.readCredentials.mock.calls.length - baseline).toBeLessThanOrEqual(1)
-    // Monitoring and attribution never ask the owner to refresh; only failover does.
+    // No renewal is due, so attribution alone must not refresh a standby.
     expect(f.readCredentials.mock.calls.every(([, options]) => options?.refresh !== true)).toBe(true)
   })
 

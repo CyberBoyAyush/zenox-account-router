@@ -8,7 +8,7 @@ import { cleanLabel, duration, formatDecision } from './display.js'
 import { parseCacheTTL } from './policy.js'
 import { buildReport, formatReport } from './report.js'
 import { RouterRpc } from './rpc.js'
-import { PROVIDERS } from './types.js'
+import { EXPIRY_MARGIN_MS, PROVIDERS } from './types.js'
 import type { Account, ProviderID, RouterConfig, RouterDecision, RouterHost, StoredCredential } from './types.js'
 
 function routerVersion(): string {
@@ -129,14 +129,12 @@ function within<T>(operation: Promise<T>, milliseconds: number): Promise<T | typ
 }
 
 const RESOLVE_TIMEOUT_MS = 5_000
-const EXPIRY_MARGIN_MS = 300_000
 
 /**
  * Credentials are resolved through OpenCode, which owns token refresh. Only accounts selected in the
  * router configuration are resolved, and refresh tokens are dropped immediately. Owner refresh of an
- * idle account only happens when routing needs it (`refresh: true`); monitoring and attribution reuse
- * the last value for known-expiring tokens. Failed resolves are remembered so a broken account is not
- * retried on every request.
+ * idle account is allowed on scheduled renewal and failover (`refresh: true`). Ordinary attribution
+ * reads reuse known-expiring standby tokens.
  */
 export function createPluginHost(ctx: Plugin.Context, config: RouterConfig): RouterHost {
   const known = new Map<string, StoredCredential>()
@@ -169,22 +167,23 @@ export function createPluginHost(ctx: Plugin.Context, config: RouterConfig): Rou
   }
   const read = async (connection: CredentialConnection, account: Account, refresh: boolean): Promise<StoredCredential> => {
     const now = Date.now()
-    if ((failed.get(account.id) ?? 0) > now) return { ...account, needsAuth: true }
+    if (!account.active && (failed.get(account.id) ?? 0) > now) return { ...account, needsAuth: true }
     const previous = known.get(account.id)
     // Only idle accounts reuse a known-expiring value. The active account's owner rotates its token
     // inside this same margin, so it must be re-read or request attribution would go permanently stale.
-    if (!refresh && !account.active && previous?.method === 'oauth' && previous.expiresAt !== undefined && previous.expiresAt - EXPIRY_MARGIN_MS <= now) return { ...previous, active: false }
+    if (!refresh && !account.active && previous?.method === 'oauth' && previous.expiresAt && previous.expiresAt - EXPIRY_MARGIN_MS <= now) return { ...previous, active: false }
     let value: Awaited<ReturnType<Plugin.Context['integration']['connection']['resolve']>> | typeof TIMED_OUT
     try { value = await within(ctx.integration.connection.resolve(connection), RESOLVE_TIMEOUT_MS) } catch { value = undefined }
     let result: StoredCredential
     if (value !== TIMED_OUT && value?.type === 'oauth' && account.method === 'oauth') {
       const extra = metadata(value.metadata)
-      result = { ...account, access: value.access, expiresAt: value.expires, ...(extra ? { metadata: extra } : {}) }
+      // OpenCode uses zero for an OAuth token with no advertised lifetime.
+      result = { ...account, access: value.access, ...(value.expires !== 0 ? { expiresAt: value.expires } : {}), ...(extra ? { metadata: extra } : {}) }
     } else if (value !== TIMED_OUT && value?.type === 'key' && account.method === 'key') result = { ...account, key: value.key }
     else {
-      // OpenCode already refreshes the active account on its own requests, so remembering its failure
-      // would only disable failover for it without saving any refresh traffic.
-      if (!account.active) failed.set(account.id, now + config.pollIntervalMs)
+      // A failed active account may become a standby on this very prompt.
+      known.delete(account.id)
+      failed.set(account.id, now + config.pollIntervalMs)
       return { ...account, needsAuth: true }
     }
     failed.delete(account.id)
@@ -310,7 +309,7 @@ export const accountRouter: Plugin.Plugin = {
         if (session.model && controlled(config, session.model.providerID)) {
           await controller.initialize(session.model.providerID)
           await controller.reclaim(session.model.providerID)
-          // Every prompt is a chance to move to the best account; it only happens when no prompt cache would be lost.
+          // Check login health and smart routing before OpenCode builds the request.
           await controller.rebalance(session.model.providerID, event.sessionID, { newSession: neverRan(session) })
         }
       })))

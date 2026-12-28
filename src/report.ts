@@ -205,8 +205,8 @@ export function layoutReport(report: StatusReport, options: { title?: boolean; c
       if (!usage) { lines.push([{ text: '      usage not checked yet', tone: 'faint' }]); continue }
       if (usage.status !== 'ok') {
         const reason: Record<string, [string, Tone]> = {
-          expired: ['sign-in token expired · OpenCode refreshes it when this account is used', 'muted'],
-          'needs-auth': ['needs sign-in · run /connect in OpenCode', 'bad'],
+          expired: ['token expired · OpenCode handles renewal', 'muted'],
+          'needs-auth': ['login check failed · if persistent, run /connect', 'bad'],
           'rate-limited': ['usage check rate-limited · will retry', 'warn'],
           unavailable: ['usage unavailable right now', 'warn'],
           unsupported: ['usage not reported for this account', 'muted'],
@@ -250,7 +250,8 @@ export function layoutReport(report: StatusReport, options: { title?: boolean; c
     lines.push([{ text: `Smart routing: once the prompt cache has expired (${windows} with`, tone: 'faint' }])
     lines.push([{ text: 'no requests), a prompt moves to the account whose allowance expires', tone: 'faint' }])
     lines.push([{ text: 'first. Mid-conversation it switches only when an account runs out.', tone: 'faint' }])
-  } else lines.push([{ text: 'The router switches accounts only when one runs out.', tone: 'faint' }])
+  } else lines.push([{ text: 'Sticky routing keeps a working account until its allowance runs out.', tone: 'faint' }])
+  lines.push([{ text: 'If a login fails, the next prompt can use a healthy subscription.', tone: 'faint' }])
   if (report.logPath) {
     // Keep the end of a long path: the file name matters more than the start.
     const path = report.logPath.replace(/^\/(?:Users|home)\/[^/]+/u, '~')

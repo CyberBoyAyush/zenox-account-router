@@ -32,7 +32,8 @@ It works for **Anthropic** (Claude Pro, Max, Team) and **OpenAI** (ChatGPT Plus,
 ## What it does
 
 - **Uses the allowance that expires first.** Once the prompt cache has expired anyway (no request for 5 minutes on Claude, 30 minutes on ChatGPT, or whatever `cache.ttl` you set in OpenCode), the next prompt moves to the account whose 5-hour window resets soonest. Allowance that resets unused is wasted, so it drains that one first.
-- **Never breaks a warm cache.** While any conversation's cache is still warm, it stays put. A new thread started next to a busy one waits too. The one exception: when the account has under 5% left, a new thread moves to an account with room, because the coming limit error would drop the cache anyway.
+- **Protects warm caches.** A new thread next to a busy one waits unless the account has under 5% left, is out of allowance or its login is unavailable.
+- **Checks backup logins.** While you're active, Zenox asks OpenCode to renew selected subscriptions near expiry. If the active login fails, the next prompt can use a healthy subscription instead.
 - **Explains itself.** Every decision, which account each session used, every usage check and every rejected request goes to a local log file you can read with `npx zenox-account-router logs`.
 - **Mid-conversation, only switches when an account is really out.** Short rate limits, model or plan restrictions, login errors, server errors and failed background title requests are left to OpenCode's normal retries.
 - **Uses the paid key last.** Your API key is only touched when every subscription you picked is confirmed out, you turned paid fallback on, and the model is on your allowlist. When a subscription is usable again, the next prompt moves back to it.
@@ -99,7 +100,8 @@ These rules come straight from the test suite. Say you picked two Claude account
 | What happens | What the router does |
 | --- | --- |
 | A hits its weekly or 5-hour limit | Switches to **B** and retries. Your prompt finishes on B. |
-| A gets a per-minute rate limit, a model/plan restriction, a login error or a server error | Nothing. OpenCode retries on A as usual. |
+| OpenCode can't resolve A's login before a prompt | Switches to a selected subscription with a working login and fresh available usage. Never pays for a login failure. |
+| A model request gets a per-minute rate limit, a model/plan restriction, a login error or a server error | Leaves the request to OpenCode. No replay on another account. |
 | Only a background title request on A hits the limit | Nothing. |
 | A runs out, but B needs a re-login, has an expired token, or is already at 100% | Nothing. You see the error instead of a risky switch. |
 | A and B are both out, paid fallback is off | Stops with the error. **The key is never used.** |
@@ -118,7 +120,7 @@ These rules come straight from the test suite. Say you picked two Claude account
 
 When it picks an account, it goes in this order: an account with fresh usage numbers and at least 5% left, then the running 5-hour window that resets soonest, then the running weekly window that resets soonest, then the most room left. Your favorite breaks exact ties, then the order you picked them in setup. It never switches on missing or stale usage numbers, and the same numbers can never make it switch back (no flip-flopping).
 
-Prefer the old behaviour? Set `"strategy": "sticky"` and it only ever switches when an account runs out (your favorite then decides fresh choices).
+Set `"strategy": "sticky"` to keep the current subscription until its allowance runs out or its login becomes unavailable.
 
 A few things that make this safe:
 
@@ -199,7 +201,8 @@ The router reads each selected account's 5-hour and weekly usage straight from A
 - It checks about once every **10 minutes while you're working**, never per message, and not at all when you're idle.
 - It backs off on errors and respects `Retry-After`.
 - Mid-conversation, usage numbers never trigger a switch on their own. Only a real quota error from a real request does. Usage numbers only steer the choice at a quiet prompt, or at a new session when the account has under 5% left.
-- At the first prompt after a quiet period it brings usage up to date (waiting at most 4 seconds). If an idle account's token expired, OpenCode refreshes it at most once per polling interval.
+- Every 30 seconds while active, Zenox checks whether a selected login is within five minutes of expiry. OpenCode handles renewal, including for backups. Checks resume on the next prompt after idle time. The timer never switches accounts.
+- A failed usage check alone doesn't cause login failover. If OpenCode can't provide a usable credential, Zenox can switch before the prompt goes out. Check `/router-status` and use `/connect` if a login stays unavailable. A new credential ID must be selected in setup.
 
 ## Logs
 
