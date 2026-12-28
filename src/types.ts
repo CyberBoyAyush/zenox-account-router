@@ -122,6 +122,8 @@ export interface ReadOptions {
 }
 
 export interface CredentialSource {
+  /** Ask the installed OpenCode plugin to resolve selected OAuth logins without switching. */
+  refreshLogins?(config: RouterConfig): Promise<void>
   /** `timeoutMs` bounds (and kills) any OpenCode command the source runs. */
   listAccounts(options?: { timeoutMs?: number }): Promise<Account[]>
   readCredentials(provider: ProviderID, options?: ReadOptions): Promise<StoredCredential[]>

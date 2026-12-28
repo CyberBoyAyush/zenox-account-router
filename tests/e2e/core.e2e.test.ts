@@ -1,7 +1,9 @@
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { runCLI } from '../../src/cli.js'
 import { RouterController } from '../../src/controller.js'
+import { createCredentialSource } from '../../src/opencode.js'
 import { RouterRpc } from '../../src/rpc.js'
 import type { ProviderID } from '../../src/types.js'
 import { blockedSockets, key, MODELS, modelRestriction, oauth, start, success, transient, usage, weeklyQuota } from './harness.js'
@@ -297,6 +299,33 @@ describe('owner-managed refresh and broken backups', () => {
 })
 
 describe('anthropic inactive account with an expired stored token', () => {
+  it('status --refresh renews the backup before any prompt, without duplicate usage calls or activation', async () => {
+    expectedRefreshes = 1
+    const active = oauth('anthropic', 'cred_a')
+    const backup = { ...oauth('anthropic', 'cred_b', { expires: Date.now() - 60_000 }), inactive: true }
+    const engine = harness = await start({ router: { anthropic: { accountIDs: ['cred_a', 'cred_b'] } }, credentials: { anthropic: [active, backup] } })
+    engine.respond(call => call.kind === 'refresh' ? Response.json({ access_token: 'access-rotated', refresh_token: 'refresh-rotated', expires_in: 28_800, token_type: 'Bearer' }) : undefined)
+    let reads = 0
+    const source = createCredentialSource({ runCommand: async (_, args) => {
+      if (args[0] === '--version') return '2.2.5'
+      if (args[1] === 'export') {
+        reads++
+        return JSON.stringify([active, reads === 1 ? backup : oauth('anthropic', 'cred_b', { access: 'access-rotated' })])
+      }
+      expect(args.slice(0, 4)).toEqual(['api', 'post', '/api/rpc/zenox-account-router/status', '--data'])
+      const { input } = JSON.parse(args[4]!) as { input: { refresh: boolean } }
+      return JSON.stringify({ output: await engine.sdk.rpc(RouterRpc).status(input, { location: engine.location }) })
+    } })
+    const output = vi.fn()
+    await runCLI(['status', '--refresh', '--json'], { source, output })
+    expect(reads).toBe(2)
+    expect(engine.calls.filter(call => call.kind === 'usage').map(call => call.authorization).sort()).toEqual([bearer('cred_a'), bearer('rotated')])
+    expect(engine.calls.some(call => call.kind === 'inference')).toBe(false)
+    expect(await engine.active('anthropic')).toBe('cred_a')
+    expect(output.mock.calls[0]![0]).not.toMatch(/access-|refresh-|expired/)
+    expect((await engine.state()).usage['anthropic:cred_b']?.status).toBe('ok')
+  }, 60_000)
+
   it('lets OpenCode refresh the backup account through its owner and then fails over to it', async () => {
     expectedRefreshes = 1
     harness = await start({ router: { anthropic: { accountIDs: ['cred_a', 'cred_b'] } }, credentials: { anthropic: [oauth('anthropic', 'cred_a'), { ...oauth('anthropic', 'cred_b', { expires: Date.now() - 60_000 }), inactive: true }] } })

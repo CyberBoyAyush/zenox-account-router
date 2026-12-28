@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { stripVTControlCharacters } from 'node:util'
 import { cleanLabel } from './display.js'
+import { RouterRpc } from './rpc.js'
 import type { Account, CredentialSource, ProviderID, StoredCredential } from './types.js'
 
 export type CommandRunner = (executable: string, args: readonly string[], timeoutMs?: number) => Promise<string>
@@ -85,7 +86,8 @@ export function parseCredentials(input: unknown, provider: ProviderID): StoredCr
     if (account.method === 'oauth' && access) credential.access = access
     if (account.method === 'key' && key) credential.key = key
     const expires = auth.expiresAt ?? auth.expires
-    if (typeof expires === 'number' && Number.isFinite(expires) && expires >= 0) credential.expiresAt = expires
+    // OpenCode uses zero when no expiry was advertised, just as in connection.resolve.
+    if (typeof expires === 'number' && Number.isFinite(expires) && expires > 0) credential.expiresAt = expires
     const metadata = object(row.metadata) ?? object(auth.metadata)
     if (metadata) {
       const allowed: Record<string, unknown> = {}
@@ -122,6 +124,26 @@ export function createCredentialSource(options: { server?: string; executable?: 
     try { return JSON.parse(await execute(executable, [...args, ...serverArgs], timeoutMs)) as unknown } catch { throw new Error('Unable to read OpenCode accounts. Check server connection and sign-in.') }
   }
   return {
+    async refreshLogins(config) {
+      const status = async (refresh: boolean) => {
+        const response = await read(['api', 'post', `/api/rpc/${RouterRpc.id}/status`, '--data', JSON.stringify({ input: { refresh } })])
+        return object(object(object(response)?.output)?.report)?.providers
+      }
+      // A custom config or --server can point at a router with a different selection.
+      // Check the credential-free report before asking that router to renew anything.
+      const providers = await status(false)
+      if (!Array.isArray(providers) || !providers.length) return
+      for (const entry of providers) {
+        const { provider, accounts } = object(entry) ?? {}
+        if ((provider !== 'anthropic' && provider !== 'openai') || !Array.isArray(accounts)) return
+        const selected = config.providers[provider]?.accountIDs
+        if (!selected || accounts.some(item => {
+          const account = object(item)
+          return account?.method !== 'key' && (typeof account?.id !== 'string' || !selected.includes(account.id))
+        })) return
+      }
+      await status(true)
+    },
     async listAccounts(options) { return parseAccounts(await read(['auth', 'list', '--format', 'json'], options?.timeoutMs)) },
     async readCredentials(provider) {
       if (provider !== 'anthropic' && provider !== 'openai') throw new Error('Unsupported credential provider.')
