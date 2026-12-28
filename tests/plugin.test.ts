@@ -814,6 +814,84 @@ describe('createPluginHost OpenAI activation settling', () => {
 })
 
 describe('createPluginHost refresh discipline', () => {
+  it('rechecks a near-expiry standby after idle instead of failing over to its cached token', async () => {
+    usageFetch()
+    const values = credentials('anthropic')
+    values[1]!.expiresAt = epoch + 200_000
+    const f = context(await configFile({ ...config('anthropic'), strategy: 'sticky', idleTimeoutMs: 90_000 }), 'anthropic', values)
+    await f.setup()
+    await f.prompt()
+    const reads = f.resolvedIDs().filter(id => id === 'b').length
+    vi.setSystemTime(epoch + 100_000)
+    const active = f.connections.get('anthropic')![0]!
+    Object.assign(active, { status: 'needs-auth' })
+    f.resolve.mockImplementation(async connection => {
+      if (connection.type === 'credential' && connection.id === 'b') throw new Error('Synthetic failure')
+      return undefined
+    })
+    await f.prompt()
+    expect(f.resolvedIDs().filter(id => id === 'b')).toHaveLength(reads + 1)
+    expect(f.activate).not.toHaveBeenCalled()
+  })
+
+  it.each(providers)('%s: the timer resolves a due standby through OpenCode and reuses its new token on failover', async provider => {
+    const monitor = usageFetch()
+    const values = credentials(provider)
+    const standby = values[1]!
+    standby.expiresAt = epoch + 360_000
+    const f = context(await configFile(config(provider)), provider, values)
+    await f.setup()
+    await f.prompt()
+    const reads = () => f.resolvedIDs().filter(id => id === 'b').length
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(reads()).toBe(1)
+    standby.access = `synthetic-${provider}-b-renewed`
+    standby.expiresAt = epoch + 3_600_000
+    await vi.advanceTimersByTimeAsync(30_000)
+    await vi.waitFor(() => expect(reads()).toBe(2))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(reads()).toBe(2)
+    expect(monitor).toHaveBeenCalledTimes(2)
+    expect(f.activate).not.toHaveBeenCalled()
+    expect(f.resolvedIDs()).not.toContain('outside')
+    expect((await reject(f, provider, values[0]!)).input.decision).toEqual({ retry: true, delay: 0 })
+    expect(f.activate.mock.calls.map(([input]) => input.credentialID)).toEqual(['b'])
+    expect((await reject(f, provider, standby)).input.decision).toEqual({ retry: true, delay: 0 })
+    expect(f.activate.mock.calls.map(([input]) => input.credentialID)).toEqual(['b', 'key'])
+  })
+
+  it('does not refresh during idle time or after a manual switch outside the selected accounts', async () => {
+    usageFetch()
+    const values = credentials('anthropic')
+    values[1]!.expiresAt = epoch + 360_000
+    const f = context(await configFile({ ...config('anthropic'), idleTimeoutMs: 90_000 }), 'anthropic', values)
+    await f.setup()
+    await f.prompt()
+    const items = f.connections.get('anthropic')!
+    items.unshift(items.pop()!)
+    await vi.advanceTimersByTimeAsync(60_000)
+    items.push(items.shift()!)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(f.resolvedIDs().filter(id => id === 'b')).toHaveLength(1)
+    values[1]!.expiresAt = epoch + 3_600_000
+    await f.prompt()
+    expect(f.resolvedIDs().filter(id => id === 'b')).toHaveLength(2)
+    expect(f.activate).not.toHaveBeenCalled()
+  })
+
+  it('a token without a lifetime never triggers scheduled renewal', async () => {
+    usageFetch()
+    const values = credentials('anthropic')
+    values[0]!.expiresAt = 0
+    const f = context(await configFile(config('anthropic')), 'anthropic', values)
+    await f.setup()
+    await f.prompt()
+    await vi.advanceTimersByTimeAsync(90_000)
+    await f.prompt()
+    expect(f.resolvedIDs().filter(id => id === 'a')).toHaveLength(1)
+    expect(f.activate).not.toHaveBeenCalled()
+  })
+
   it('remembers a failed resolve and does not retry it on every read', async () => {
     const f = context(await configFile())
     f.resolve.mockImplementation(async connection => {

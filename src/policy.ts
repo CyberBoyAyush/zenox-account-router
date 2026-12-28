@@ -106,20 +106,20 @@ export function rankAccounts(config: ProviderConfig, accounts: Account[], usage:
 
 export type ChoiceKind = 'sticky' | 'favorite' | 'best' | 'none'
 
-export function chooseInitial(config: ProviderConfig, accounts: Account[], usage: UsageSnapshot[], now: number, strategy: RoutingStrategy = 'sticky'): { accountID?: string; reason: string; kind: ChoiceKind } {
+export function chooseInitial(config: ProviderConfig, accounts: Account[], usage: UsageSnapshot[], now: number, strategy: RoutingStrategy = 'sticky', maxAge = 600_000): { accountID?: string; reason: string; kind: ChoiceKind } {
   const selected = accounts.filter(account => account.method === 'oauth' && config.accountIDs.includes(account.id) && !account.needsAuth)
   const active = selected.find(account => account.active)
   if (active) return { accountID: active.id, kind: 'sticky', reason: 'Keep the active selected account sticky; monitoring alone never switches it.' }
-  const eligible = selected.filter(account => !usageBlocks(usageFor(usage, account), now))
+  const eligible = selected.filter(account => !usageBlocks(usageFor(usage, account), now, maxAge))
   if (strategy === 'smart') {
-    const [best] = rankAccounts(config, eligible, usage, now)
+    const [best] = rankAccounts(config, eligible, usage, now, maxAge)
     return best ? { accountID: best.id, kind: 'best', reason: 'Use the allowance that expires soonest, then the one with most room left.' } : { kind: 'none', reason: 'No eligible selected subscription; initial selection never authorizes paid fallback.' }
   }
   const favorite = eligible.find(account => account.id === config.favoriteAccountID)
   if (favorite) return { accountID: favorite.id, kind: 'favorite', reason: 'Use the selected favorite for initial selection.' }
   const score = (account: Account): number[] => {
     const item = usageFor(usage, account)
-    if (!freshUsage(item, now)) return [0, 0, 0]
+    if (!freshUsage(item, now, maxAge)) return [0, 0, 0]
     const session = item.windows.find(window => !window.model && window.durationSeconds === 18_000)
     const weekly = item.windows.find(window => !window.model && window.durationSeconds === 604_800)
     return [1, Number(session?.resetsAt !== null && session?.resetsAt !== undefined && session.resetsAt > now), weekly?.usedPercent === null || weekly?.usedPercent === undefined ? -1 : 100 - weekly.usedPercent]

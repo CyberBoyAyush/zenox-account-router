@@ -213,6 +213,24 @@ describe('anthropic empty credit balance through real OpenCode core', () => {
 })
 
 describe('owner-managed refresh and broken backups', () => {
+  it.each(providers)('%s: a rejected active refresh switches before inference and never retries the broken login on the next prompt', async provider => {
+    // The embedded OpenAI provider also resolves the active credential before Zenox's prompt hook.
+    expectedRefreshes = provider === 'openai' ? 2 : 1
+    harness = await start({
+      router: { [provider]: { accountIDs: ['cred_a', 'cred_b'] } },
+      credentials: { [provider]: [oauth(provider, 'cred_b'), oauth(provider, 'cred_a', { expires: Date.now() + 180_000 })] },
+    })
+    harness.respond(call => call.kind === 'refresh' ? Response.json({ error: 'invalid_grant' }, { status: 400 }) : undefined)
+    const first = await harness.run(provider)
+    expect(first.text).toBe('fake success')
+    expect(await harness.active(provider)).toBe('cred_b')
+    expect(harness.calls.filter(call => call.kind === 'refresh')).toHaveLength(expectedRefreshes)
+    expect((await harness.run(provider, 'again', first.sessionID)).text).toBe('fake success')
+    expect(harness.primaries(provider).map(call => call.authorization)).toEqual([bearer('cred_b'), bearer('cred_b')])
+    if (provider === 'openai') expect(harness.primaries(provider).every(call => call.workspace === 'ws-cred_b')).toBe(true)
+    expect((await harness.state()).cooldowns).toEqual({})
+  }, 60_000)
+
   it('openai: OpenCode refreshes an expired idle backup through its owner, then fails over to it with its workspace', async () => {
     expectedRefreshes = 1
     harness = await start({ router: { openai: { accountIDs: ['cred_a', 'cred_b'] } }, credentials: { openai: [oauth('openai', 'cred_a'), { ...oauth('openai', 'cred_b', { expires: Date.now() - 60_000 }), inactive: true }] } })

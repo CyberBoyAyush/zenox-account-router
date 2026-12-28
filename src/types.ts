@@ -1,4 +1,6 @@
 export const PROVIDERS = ['anthropic', 'openai'] as const
+/** OpenCode's connection.resolve renews OAuth credentials within five minutes of expiry. */
+export const EXPIRY_MARGIN_MS = 300_000
 export type ProviderID = (typeof PROVIDERS)[number]
 
 export interface Account {
@@ -14,6 +16,8 @@ export interface StoredCredential extends Account {
   access?: string
   key?: string
   expiresAt?: number
+  /** An expiring standby reused for attribution, without a live OpenCode resolve. */
+  reused?: boolean
   metadata?: Record<string, unknown>
 }
 
@@ -64,7 +68,7 @@ export interface ProviderConfig {
 
 /**
  * `smart` also moves to the account whose allowance expires soonest, but only at a cache-safe moment.
- * `sticky` only ever switches when the active account runs out.
+ * `sticky` keeps the active subscription until it runs out or its login becomes unusable.
  */
 export type RoutingStrategy = 'smart' | 'sticky'
 
@@ -113,7 +117,7 @@ export interface RouterDecision {
 }
 
 export interface ReadOptions {
-  /** Allow the credential owner to refresh expired/expiring tokens. Only failover needs this. */
+  /** Let OpenCode renew expiring standby accounts during scheduled checks and failover. */
   refresh?: boolean
 }
 

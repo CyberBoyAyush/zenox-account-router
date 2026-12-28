@@ -20,7 +20,7 @@ export function describeUsage(usage: UsageSnapshot, now: number): string {
   if (usage.status !== 'ok') {
     const status: Record<string, string> = {
       expired: 'sign-in token expired (OpenCode refreshes it when the account is needed)',
-      'needs-auth': 'needs sign-in (run /connect in OpenCode)',
+      'needs-auth': 'login check failed (if it persists, run /connect in OpenCode)',
       'rate-limited': 'usage check was rate-limited by the provider',
       unavailable: 'usage check failed or returned something unreadable',
       unsupported: 'usage is not reported for this account',

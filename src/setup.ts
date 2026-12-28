@@ -130,7 +130,7 @@ export async function runSetup(options: {
   try {
     prompts.intro('Zenox Account Router — sticky subscription failover for OpenCode')
     prompts.note(wrap([
-      '• Stays on your current account and switches only when it is confirmed out of quota.',
+      '• Checks subscription logins and can switch before a prompt if the active login fails.',
       '• A switch changes the active account for that provider in every OpenCode session.',
       '• Routed providers use HTTP instead of WebSockets so failures can be traced to the right account.',
       '• Usage is checked with Anthropic/OpenAI about every 10 minutes while you are active.',
@@ -186,7 +186,7 @@ export async function runSetup(options: {
       review.push(`  Paid fallback:  ${settings.allowPaidFallback && settings.apiKeyAccountID ? `ON — ${label(settings.apiKeyAccountID)} for ${settings.apiKeyModels.map(cleanLabel).join(', ')}` : 'off'}`)
     }
     review.push(`Usage checks:     every ${Number(minutes)} minutes while active`)
-    review.push('Routing:          smart (after 5 quiet minutes, use the allowance that expires first; set "strategy": "sticky" to only switch when one runs out)')
+    review.push('Routing:          smart (after a quiet period, use the allowance that expires first; sticky keeps a usable account until its quota runs out)')
     review.push('Credentials:      none stored')
     prompts.note(wrap(review.join('\n')), 'Review')
     if (!await ask(prompts.confirm({ message: 'Save this configuration?', initialValue: false }))) { prompts.outro('Cancelled; no files changed.'); return null }

@@ -252,7 +252,7 @@ describe('consent-driven onboarding', () => {
 
   it('dry-run is offline and delegates the selected accounts and saved usage to policy without activation', async () => temporary(async directory => {
     const path = join(directory, 'router.json')
-    await saveConfig(configured(), path)
+    await saveConfig({ ...configured(), pollIntervalMs: 900_000 }, path)
     const injected = source()
     const output = vi.fn()
     const fetch = vi.fn<typeof globalThis.fetch>()
@@ -261,7 +261,7 @@ describe('consent-driven onboarding', () => {
     expect(injected.listAccounts).not.toHaveBeenCalled()
     expect(injected.readCredentials).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
-    expect(chooseInitial).toHaveBeenCalledWith(configured().providers.anthropic, expect.arrayContaining([expect.objectContaining({ id: 'oauth-a', method: 'oauth' })]), [], 1234, 'smart')
+    expect(chooseInitial).toHaveBeenCalledWith(configured().providers.anthropic, expect.arrayContaining([expect.objectContaining({ id: 'oauth-a', method: 'oauth' })]), [], 1234, 'smart', 900_000)
     expect(JSON.parse(output.mock.calls[0]![0] as string)).toEqual({ choices: [{ provider: 'anthropic', accountID: 'oauth-b', reason: 'best available usage' }], strategy: 'smart', refreshed: false, activated: false })
   }))
 

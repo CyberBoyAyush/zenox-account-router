@@ -51,7 +51,7 @@ export function parseCLIArguments(args: string[]): CLIArguments {
   return options
 }
 
-type InitialChoice = (config: ProviderConfig, accounts: Account[], usage: UsageSnapshot[], now: number, strategy?: RoutingStrategy) => { accountID?: string; reason: string; kind?: string }
+type InitialChoice = (config: ProviderConfig, accounts: Account[], usage: UsageSnapshot[], now: number, strategy?: RoutingStrategy, maxAge?: number) => { accountID?: string; reason: string; kind?: string }
 
 export async function runCLI(args = process.argv.slice(2), dependencies: { source?: CredentialSource; output?: (text: string) => void; now?: () => number; fetch?: typeof globalThis.fetch; chooseInitial?: InitialChoice; color?: boolean } = {}): Promise<void> {
   const options = parseCLIArguments(args)
@@ -134,11 +134,11 @@ export async function runCLI(args = process.argv.slice(2), dependencies: { sourc
     if (settings.allowPaidFallback && settings.apiKeyAccountID && current === settings.apiKeyAccountID) {
       // Mirrors the controller's reclaim: leave the key once a subscription is out of cooldown and not exhausted.
       const ready = accounts.filter(account => account.method === 'oauth' && !((state.cooldowns[`${provider}:${account.id}`]?.until ?? 0) > now))
-      const back = chooseInitial(settings, ready, usage, now, config.strategy).accountID
+      const back = chooseInitial(settings, ready, usage, now, config.strategy, config.pollIntervalMs).accountID
       choices.push({ provider, ...(back ? { accountID: back, kind: 'return', reason: 'Return from the paid key to a usable subscription at the next prompt.' } : { accountID: settings.apiKeyAccountID, kind: 'paid', reason: 'Keep the paid key until a selected subscription is usable again.' }) })
       continue
     }
-    choices.push({ provider, ...chooseInitial(settings, accounts, usage, now, config.strategy) })
+    choices.push({ provider, ...chooseInitial(settings, accounts, usage, now, config.strategy, config.pollIntervalMs) })
   }
   const report = buildReport(config, state, { now, accounts: live, live: options.refresh })
   if (options.json) {
