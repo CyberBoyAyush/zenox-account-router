@@ -86,7 +86,7 @@ export function buildReport(config: RouterConfig, state: RouterState, options: {
     const alternatives = accounts
       .filter(account => account.method === 'oauth' && account.id !== current && !account.needsAuth && !account.cooldownUntil)
       .map((account): Account => ({ id: account.id, provider, label: account.label, method: 'oauth', active: false }))
-    const choice = chooseInitial(settings, alternatives, Object.values(state.usage), options.now, config.strategy).accountID
+    const choice = chooseInitial(settings, alternatives, Object.values(state.usage), options.now, config.strategy, config.pollIntervalMs).accountID
     // Mirrors the controller: the key is only used once every selected subscription is signed in and exhausted.
     const key = accounts.find(account => account.method === 'key')
     const keyUsable = !!key && key.id !== current && !key.needsAuth && !key.cooldownUntil && accounts.every(account => account.method === 'key' || !account.needsAuth)

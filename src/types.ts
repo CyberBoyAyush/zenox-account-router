@@ -16,6 +16,8 @@ export interface StoredCredential extends Account {
   access?: string
   key?: string
   expiresAt?: number
+  /** An expiring standby reused for attribution, without a live OpenCode resolve. */
+  reused?: boolean
   metadata?: Record<string, unknown>
 }
 

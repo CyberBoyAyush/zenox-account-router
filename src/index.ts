@@ -171,7 +171,7 @@ export function createPluginHost(ctx: Plugin.Context, config: RouterConfig): Rou
     const previous = known.get(account.id)
     // Only idle accounts reuse a known-expiring value. The active account's owner rotates its token
     // inside this same margin, so it must be re-read or request attribution would go permanently stale.
-    if (!refresh && !account.active && previous?.method === 'oauth' && previous.expiresAt && previous.expiresAt - EXPIRY_MARGIN_MS <= now) return { ...previous, active: false }
+    if (!refresh && !account.active && previous?.method === 'oauth' && previous.expiresAt && previous.expiresAt - EXPIRY_MARGIN_MS <= now) return { ...previous, active: false, reused: true }
     let value: Awaited<ReturnType<Plugin.Context['integration']['connection']['resolve']>> | typeof TIMED_OUT
     try { value = await within(ctx.integration.connection.resolve(connection), RESOLVE_TIMEOUT_MS) } catch { value = undefined }
     let result: StoredCredential

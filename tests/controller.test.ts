@@ -666,6 +666,163 @@ describe.each(providers)('%s quota-driven routing with actual provider adapters'
 })
 
 describe.each(providers)('%s monitoring scheduling', provider => {
+  it('never switches on pre-renewal evidence when the standby hangs past the prompt budget', async () => {
+    const f = fixture(provider, { cold: true, strategy: 'sticky' })
+    f.credentials[0]!.expiresAt = epoch + 10_000
+    await f.controller.initialize(provider)
+    await f.controller.rebalance(provider)
+    f.advance(10_000)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      f.readCredentials.mockImplementationOnce(async () => {
+        await new Promise(resolve => setTimeout(resolve, 5_000))
+        f.credentials[0]!.expiresAt = epoch + hours(1)
+        f.credentials[1]!.needsAuth = true
+        return structuredClone(f.credentials)
+      })
+      const prompt = f.controller.rebalance(provider)
+      await vi.advanceTimersByTimeAsync(4_000)
+      await prompt
+      expect(f.activate).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1_000)
+      await f.controller.rebalance(provider)
+      expect(f.activate).not.toHaveBeenCalled()
+    } finally { vi.useRealTimers() }
+  })
+
+  it('verifies the backup before the credential cache expires during the final account check', async () => {
+    const f = fixture(provider, { cold: true })
+    f.credentials[0]!.needsAuth = true
+    await f.controller.initialize(provider)
+    f.advance(29_500)
+    f.listAccounts.mockImplementationOnce(async () => structuredClone(f.accounts)).mockImplementationOnce(async () => {
+      f.advance(600)
+      return structuredClone(f.accounts)
+    })
+    await f.controller.rebalance(provider)
+    expect(f.activate.mock.calls).toEqual([[provider, 'b']])
+    expect(f.readCredentials).toHaveBeenLastCalledWith(provider, { refresh: true })
+  })
+
+  it('renews after joining a usage poll that began just before active expiry', async () => {
+    const f = fixture(provider, { cold: true, strategy: 'sticky' })
+    f.credentials[0]!.expiresAt = epoch + 10_000
+    await f.controller.initialize(provider)
+    await f.controller.rebalance(provider)
+    f.advance(9_900)
+    delete f.state.usage[`${provider}:b`]
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const started = new Promise<void>(resolve => f.setMonitor(async () => {
+      resolve()
+      await gate
+      return Response.json(monitorBody(provider, f.now()))
+    }))
+    const poll = f.controller.refresh(provider)
+    await started
+    f.advance(600)
+    f.credentials[0]!.expiresAt = epoch + hours(1)
+    const prompt = f.controller.rebalance(provider)
+    await Promise.resolve()
+    release()
+    await Promise.all([poll, prompt])
+    expect(f.activate).not.toHaveBeenCalled()
+    expect(f.readCredentials).toHaveBeenLastCalledWith(provider, { refresh: true })
+  })
+
+  it('retries failed logins during usage backoff and reclaims the paid key without probing early', async () => {
+    const f = fixture(provider, { cold: true, strategy: 'sticky', idleTimeoutMs: 90_000 })
+    f.setActive('key')
+    f.credentials[0]!.expiresAt = epoch + 360_000
+    f.credentials[1]!.expiresAt = epoch + 360_000
+    f.setMonitor(() => new Response(null, { status: 429, headers: { 'retry-after': '3600' } }))
+    await f.controller.initialize(provider)
+    f.advance(60_000)
+    for (const c of f.credentials.slice(0, 2)) { c.needsAuth = true; delete c.expiresAt }
+    await f.controller.tick()
+    expect(f.state.usage[`${provider}:a`]?.status).toBe('needs-auth')
+    f.advance(interval)
+    f.credentials[0]!.needsAuth = false
+    f.credentials[0]!.expiresAt = f.now() + hours(1)
+    await f.controller.tick()
+    expect(f.readCredentials).toHaveBeenCalledTimes(2)
+    await f.controller.initialize(provider)
+    await f.controller.reclaim(provider)
+    expect(f.activate.mock.calls).toEqual([[provider, 'a']])
+    expect(f.fetch).toHaveBeenCalledTimes(2)
+    expect(f.state.usage[`${provider}:a`]).toMatchObject({ status: 'unavailable', retryAt: epoch + hours(1) })
+  })
+
+  it('clears a local login failure and retrieves usage after recovery before the next regular poll', async () => {
+    const f = fixture(provider, { cold: true, strategy: 'sticky' })
+    f.credentials[0]!.needsAuth = true
+    await f.controller.initialize(provider)
+    f.advance(60_000)
+    f.credentials[0]!.needsAuth = false
+    await f.controller.rebalance(provider)
+    expect(f.activate).not.toHaveBeenCalled()
+    expect(f.state.usage[`${provider}:a`]?.status).toBe('ok')
+    expect(f.fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('backs off an unchanged startup token until expiry, even when the prompt and timer both run', async () => {
+    const f = fixture(provider, { cold: true })
+    f.credentials[1]!.expiresAt = epoch + 200_000
+    await f.controller.initialize(provider)
+    await f.controller.rebalance(provider)
+    f.advance(199_999)
+    await f.controller.tick()
+    expect(f.readCredentials).toHaveBeenCalledTimes(1)
+    f.advance(1)
+    f.credentials[1]!.expiresAt = f.now() + hours(1)
+    await Promise.all([f.controller.tick(), f.controller.rebalance(provider)])
+    expect(f.readCredentials).toHaveBeenCalledTimes(2)
+    expect(f.readCredentials).toHaveBeenLastCalledWith(provider, { refresh: true })
+  })
+
+  it('uses the configured freshness window to rank healthy backups during login failover', async () => {
+    const f = fixture(provider, { cold: true, pollIntervalMs: minutes(15), settings: { accountIDs: ['a', 'b', 'c'] } })
+    f.setMonitor(usageBy(f, { b: { session: hours(4) }, c: { session: hours(1) } }))
+    await f.controller.initialize(provider)
+    f.advance(minutes(12))
+    f.accounts[0]!.needsAuth = true
+    await f.controller.rebalance(provider)
+    expect(f.activate.mock.calls).toEqual([[provider, 'c']])
+  })
+
+  it('renews a better standby without moving a healthy warm conversation', async () => {
+    const f = fixture(provider, { cold: true })
+    f.setMonitor(usageBy(f, userCase))
+    f.credentials[1]!.expiresAt = epoch + 360_000
+    await f.controller.initialize(provider)
+    await converse(f)
+    f.advance(60_000)
+    f.credentials[1]!.expiresAt = f.now() + hours(1)
+    await f.controller.rebalance(provider)
+    expect(f.readCredentials).toHaveBeenLastCalledWith(provider, { refresh: true })
+    expect(f.activate).not.toHaveBeenCalled()
+  })
+
+  it('keeps a healthy account on a quiet prompt while the preferred standby is still renewing', async () => {
+    const f = fixture(provider, { cold: true })
+    f.setMonitor(usageBy(f, userCase))
+    f.credentials[1]!.expiresAt = epoch + 360_000
+    await f.controller.initialize(provider)
+    f.advance(60_000)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      f.readCredentials.mockImplementationOnce(async () => {
+        await new Promise(resolve => setTimeout(resolve, 5_000))
+        return f.credentials.map(value => value.id === 'b' ? { ...value, needsAuth: true } : value)
+      })
+      const prompt = f.controller.rebalance(provider)
+      await vi.advanceTimersByTimeAsync(4_000)
+      await prompt
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(f.activate).not.toHaveBeenCalled()
+    } finally { vi.useRealTimers() }
+  })
+
   it('renews staggered standby logins at the five-minute boundary without polling usage early or switching', async () => {
     const f = fixture(provider, { cold: true, settings: { accountIDs: ['a', 'b', 'c'] } })
     f.credentials[1]!.expiresAt = epoch + 360_000

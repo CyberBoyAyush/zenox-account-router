@@ -12,6 +12,7 @@ import type { Account, Fetch, ProviderAdapter, ProviderConfig, ProviderID, Quota
 const PREPARE_TIMEOUT_MS = 4_000
 const ACTIVITY_SAVE_MS = 60_000
 const CREDENTIAL_CACHE_MS = 30_000
+const RECENT_READ_MS = 5_000
 
 export interface RequestScope {
   sessionID: string
@@ -151,6 +152,10 @@ export class RouterController {
     return accounts.filter(account => account.provider === provider && (account.method === 'oauth' && config.accountIDs.includes(account.id) || account.method === 'key' && config.allowPaidFallback && config.apiKeyAccountID === account.id))
   }
 
+  private choose(settings: ProviderConfig, accounts: Account[], now: number) {
+    return chooseInitial(settings, accounts, Object.values(this.state.usage), now, this.config.strategy, this.config.pollIntervalMs)
+  }
+
   /**
    * Cached for 30s; `force` re-reads at most every 5s and concurrent readers share one in-flight read.
    * Scheduled renewals and failover bypass the idle credential cache.
@@ -158,7 +163,7 @@ export class RouterController {
   private async readCredentials(provider: ProviderID, options: { force?: boolean; refresh?: boolean } = {}): Promise<StoredCredential[]> {
     const cached = this.credentials.get(provider)
     const age = cached ? this.now() - cached.at : Infinity
-    if (!options.refresh && cached && (age < 5_000 || (!options.force && age < CREDENTIAL_CACHE_MS))) return cached.values
+    if (!options.refresh && cached && (age < RECENT_READ_MS || (!options.force && age < CREDENTIAL_CACHE_MS))) return cached.values
     const key = `${provider}:${options.refresh ? 'refresh' : 'read'}`
     const pending = this.reading.get(`${provider}:refresh`) ?? this.reading.get(key)
     if (pending) return pending
@@ -168,6 +173,7 @@ export class RouterController {
       // A slower attribution read must never overwrite a renewal with the old standby token.
       if (options.refresh) await this.reading.get(`${provider}:read`)?.catch(() => undefined)
       if (this.abort.signal.aborted) return []
+      const started = this.now()
       const values = (await this.host.readCredentials(provider, { refresh: options.refresh === true })).filter(value => value.provider === provider && (value.method === 'oauth' && config.accountIDs.includes(value.id) || value.method === 'key' && config.allowPaidFallback && value.id === config.apiKeyAccountID))
       if (this.abort.signal.aborted) return []
       const now = this.now()
@@ -177,13 +183,25 @@ export class RouterController {
         if (!value) { this.health.delete(key); continue }
         const previous = this.health.get(key)
         const expiresAt = value.expiresAt
+        const unavailable = !!credentialStatus(value, now)
         let renewAt = expiresAt ? expiresAt - EXPIRY_MARGIN_MS : Infinity
-        // OpenCode can return an unchanged token. Don't ask again on every tick.
-        if (renewAt <= now) {
-          if (options.refresh) renewAt = Math.min(now + this.config.pollIntervalMs, expiresAt && expiresAt > now ? expiresAt : Infinity)
-          else if (previous && previous.expiresAt === expiresAt) renewAt = previous.renewAt
+        if (value.reused && previous) renewAt = previous.renewAt
+        else if (unavailable && expiresAt === undefined) {
+          // Retry independently of usage Retry-After. Attribution must not postpone the retry.
+          renewAt = previous?.unavailable && previous.renewAt > now ? previous.renewAt : now + this.config.pollIntervalMs
+        } else if (expiresAt && renewAt <= started) {
+          // A live resolve (including startup) may return the same short-lived token.
+          if (expiresAt > started) renewAt = Math.min(now + this.config.pollIntervalMs, expiresAt)
+          else if (options.refresh) renewAt = now + this.config.pollIntervalMs
+          else if (previous?.expiresAt === expiresAt) renewAt = previous.renewAt
         }
-        this.health.set(key, { unavailable: !!credentialStatus(value, now), renewAt, expiresAt })
+        this.health.set(key, { unavailable, renewAt, expiresAt })
+        const usage = this.state.usage[key]
+        if (previous?.unavailable && !unavailable && (usage?.status === 'needs-auth' || usage?.status === 'expired')) {
+          // Drop the obsolete login warning, but retain any upstream usage backoff.
+          usage.status = 'unavailable'
+          usage.retryAt = Math.max(usage.retryAt ?? 0, usage.checkedAt + 60_000)
+        }
       }
       this.credentials.set(provider, { values, at: now })
       return values
@@ -196,25 +214,25 @@ export class RouterController {
     return (this.health.get(`${provider}:${id}`)?.renewAt ?? Infinity) <= now
   }
 
-  async refresh(provider: ProviderID, reason: 'monitor' | 'startup' | 'evidence' = 'monitor'): Promise<void> {
+  async refresh(provider: ProviderID, reason: 'monitor' | 'startup' | 'evidence' | 'verify' = 'monitor'): Promise<void> {
     const settings = this.config.providers[provider]
     if (!settings || this.suspended.has(provider) || this.abort.signal.aborted) return
     const pending = this.polling.get(provider)
     if (pending) return pending
     const operation = (async () => {
       const now = this.now()
-      const renew = settings.accountIDs.some(id => this.renewalDue(provider, id, now))
-      const due = settings.accountIDs.filter(id => {
+      const renew = reason === 'verify' || settings.accountIDs.some(id => this.renewalDue(provider, id, now))
+      const due = (id: string): boolean => {
         const key = `${provider}:${id}`
         const value = this.state.usage[key]
         if (value?.retryAt && value.retryAt > now) return false
         if (reason === 'evidence') return now - (this.probes.get(key) ?? -Infinity) >= 60_000
-        if (renew && value?.status === 'expired' && now - value.checkedAt >= 60_000) return true
+        if (value?.status === 'unavailable' && value.retryAt !== undefined) return true
         return !value || now - value.checkedAt >= settingsInterval(this.config)
-      })
+      }
       // On startup persisted usage can still be fresh, but contains no credential lifetimes.
       if (reason !== 'startup') {
-        if (!due.length && !renew) return
+        if (!renew && !settings.accountIDs.some(due)) return
         const accounts = await this.host.listAccounts()
         const active = accounts.find(account => account.provider === provider && account.active)
         if (active && !this.selected(provider, accounts).some(account => account.id === active.id)) return
@@ -226,7 +244,7 @@ export class RouterController {
         const key = `${provider}:${id}`
         const credential = credentials.find(value => value.id === id && value.method === 'oauth')
         // Local login failures can be reported between usage polls. Never bypass endpoint backoff.
-        if (!due.includes(id)) {
+        if (!due(id)) {
           const status = credential && credentialStatus(credential, this.now())
           const previous = this.state.usage[key]
           if (!status || previous?.status === status) continue
@@ -273,7 +291,7 @@ export class RouterController {
       const selected = this.selected(provider, accounts)
       if (active && !selected.some(account => account.id === active.id)) return pause(active)
       const initial = selected.filter(account => account.active || !this.blocked(provider, account.id, this.now()))
-      const decision = active?.method === 'key' || active?.needsAuth ? undefined : chooseInitial(settings, initial, Object.values(this.state.usage), this.now(), this.config.strategy)
+      const decision = active?.method === 'key' || active?.needsAuth ? undefined : this.choose(settings, initial, this.now())
       const choice = active?.method === 'key' ? active.id : decision?.accountID
       if (choice) {
         if (choice !== active?.id) {
@@ -422,7 +440,7 @@ export class RouterController {
         return true
       }
       const alternatives = selected.filter(account => account.method === 'oauth' && usable(account) && !current.visited.has(account.id) && !this.blocked(provider, account.id, now))
-      const choice = chooseInitial(settings, alternatives.map(account => ({ ...account, active: false })), Object.values(this.state.usage), now, this.config.strategy).accountID
+      const choice = this.choose(settings, alternatives.map(account => ({ ...account, active: false })), now).accountID
       let next = choice
       if (!next && settings.allowPaidFallback && settings.apiKeyAccountID && settings.apiKeyModels.includes(input.model.id) && settings.accountIDs.every(id => selected.some(account => account.id === id && account.method === 'oauth' && usable(account)) && this.confirmedExhausted(provider, id, now))) {
         const key = selected.find(account => account.id === settings.apiKeyAccountID && account.method === 'key' && !account.needsAuth)
@@ -482,7 +500,7 @@ export class RouterController {
       if (!candidates.length) return
       const credentials = await this.readCredentials(provider, { refresh: true })
       const usable = candidates.filter(account => credentials.some(value => value.id === account.id && value.method === 'oauth' && !value.needsAuth && !!value.access && (!value.expiresAt || value.expiresAt > now)))
-      const choice = chooseInitial(settings, usable.map(account => ({ ...account, active: false })), Object.values(this.state.usage), now, this.config.strategy).accountID
+      const choice = this.choose(settings, usable.map(account => ({ ...account, active: false })), now).accountID
       if (!choice || !onKey(await this.host.listAccounts())) return
       await this.host.activate(provider, choice)
       this.state.sticky[provider] = choice
@@ -578,14 +596,21 @@ export class RouterController {
       this.record({ provider, event: 'wait', from, to, reason: `New session: moving to ${to} would help, but a conversation used ${from} ${ago}, so it waits until that prompt cache goes cold. Why move: ${plan.reason}` })
       return
     }
-    await this.within(this.prepare(provider, active), PREPARE_TIMEOUT_MS)
+    const prepared = await this.within(this.prepare(provider, active, settings), PREPARE_TIMEOUT_MS)
     await this.serial(async () => {
       if (this.abort.signal.aborted) return
       const latest = await this.host.listAccounts()
       const current = latest.find(account => account.provider === provider && account.active)
       if (current?.id !== active.id || current.method !== 'oauth') return
+      // A resolve can outlast the prompt budget. Neither routing path may use the old
+      // snapshot while its replacement is pending or the account is due for renewal.
+      const ready = (id: string): boolean => {
+        if (prepared && !this.reading.has(`${provider}:refresh`) && !this.reading.has(`${provider}:read`) && !this.renewalDue(provider, id, this.now())) return true
+        this.record({ provider, event: 'no-switch', level: 'warn', from: this.label(provider, current.id, latest), reason: 'Login verification incomplete. Keeping the current account.' })
+        return false
+      }
       if (current.needsAuth || this.loginUnavailable(provider, current.id, this.now())) {
-        await this.failoverLogin(provider, settings, current, latest)
+        if (ready(current.id)) await this.failoverLogin(provider, settings, current, latest)
         return
       }
       if (this.config.strategy !== 'smart') return
@@ -593,6 +618,7 @@ export class RouterController {
       const quietNow = await this.quietFor(provider, true)
       // Sampled after every await, so a window that reset or usage that went stale meanwhile is seen.
       const now = this.now()
+      if (this.loginUnavailable(provider, current.id, now)) return
       const blocked = this.blocked(provider, current.id, now)
       const warm = !blocked && quietNow < window
       // Fresh usage must still show the account nearly out before a warm cache is given up.
@@ -604,6 +630,7 @@ export class RouterController {
         this.record({ provider, event: 'keep', from: this.label(provider, current.id, latest), reason: plan.reason })
         return
       }
+      if (!ready(plan.accountID)) return
       await this.host.activate(provider, plan.accountID)
       this.state.sticky[provider] = plan.accountID
       const reason = warm ? `${plan.reason} Moved at a new session despite a warm prompt cache, since a limit error would drop it soon anyway.` : plan.reason
@@ -612,19 +639,24 @@ export class RouterController {
     })
   }
 
-  private async prepare(provider: ProviderID, active: Account): Promise<void> {
+  private async prepare(provider: ProviderID, active: Account, settings: ProviderConfig): Promise<boolean> {
     await this.refresh(provider)
-    // A timer may have observed a failure long before this prompt. Recheck both logins if
-    // the recent credential cache has gone cold, even when usage numbers are still fresh.
-    if (active.needsAuth || this.loginUnavailable(provider, active.id, this.now())) await this.readCredentials(provider)
+    // A joined poll may predate expiry. Ordinary reads may also reuse an expiring standby.
+    const now = this.now()
+    const cached = this.credentials.get(provider)
+    const failed = active.needsAuth || this.loginUnavailable(provider, active.id, now)
+    const verify = failed && (!cached || now - cached.at >= RECENT_READ_MS || cached.values.some(value => value.reused))
+    if (!verify && !settings.accountIDs.some(id => this.renewalDue(provider, id, now))) return true
+    await this.refresh(provider, 'verify')
+    return this.credentials.get(provider) !== cached
   }
 
   /** Called under the switch lock at a prompt boundary. Login failure is never evidence for spending. */
   private async failoverLogin(provider: ProviderID, settings: ProviderConfig, current: Account, accounts: Account[]): Promise<void> {
     const now = this.now()
-    const checked = this.credentials.get(provider)?.at
+    const cached = this.credentials.get(provider)
     const eligible = this.selected(provider, accounts).filter(account => {
-      if (checked === undefined || now - checked >= CREDENTIAL_CACHE_MS) return false
+      if (!cached || now - cached.at >= CREDENTIAL_CACHE_MS || cached.values.some(value => value.id === account.id && value.reused)) return false
       if (account.method !== 'oauth' || account.active || account.needsAuth || this.blocked(provider, account.id, now)) return false
       const key = `${provider}:${account.id}`
       if (!this.health.has(key) || this.renewalDue(provider, account.id, now)) return false
@@ -632,7 +664,7 @@ export class RouterController {
       const quota = standing(usage, now, this.config.pollIntervalMs)
       return quota.fresh && quota.left > 0 && (usage?.allowed === true || this.measured(provider, account.id))
     })
-    const choice = chooseInitial(settings, eligible, Object.values(this.state.usage), now, this.config.strategy).accountID
+    const choice = this.choose(settings, eligible, now).accountID
     const from = this.label(provider, current.id, accounts)
     if (!choice) {
       this.record({ provider, event: 'no-switch', level: 'warn', from, reason: 'Login unavailable. No verified subscription to switch to.' })
@@ -660,10 +692,10 @@ export class RouterController {
     return value.fresh && !value.blocked && !value.headroom
   }
 
-  private async within(operation: Promise<unknown>, milliseconds: number): Promise<void> {
+  private async within(operation: Promise<boolean>, milliseconds: number): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined
-    const limit = new Promise<void>(resolve => { timer = setTimeout(resolve, milliseconds) })
-    try { await Promise.race([operation.catch(() => undefined), limit]) } finally { clearTimeout(timer) }
+    const limit = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), milliseconds) })
+    try { return await Promise.race([operation.catch(() => false), limit]) } finally { clearTimeout(timer) }
   }
 
   async tick(): Promise<void> {

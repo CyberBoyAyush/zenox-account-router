@@ -814,6 +814,26 @@ describe('createPluginHost OpenAI activation settling', () => {
 })
 
 describe('createPluginHost refresh discipline', () => {
+  it('rechecks a near-expiry standby after idle instead of failing over to its cached token', async () => {
+    usageFetch()
+    const values = credentials('anthropic')
+    values[1]!.expiresAt = epoch + 200_000
+    const f = context(await configFile({ ...config('anthropic'), strategy: 'sticky', idleTimeoutMs: 90_000 }), 'anthropic', values)
+    await f.setup()
+    await f.prompt()
+    const reads = f.resolvedIDs().filter(id => id === 'b').length
+    vi.setSystemTime(epoch + 100_000)
+    const active = f.connections.get('anthropic')![0]!
+    Object.assign(active, { status: 'needs-auth' })
+    f.resolve.mockImplementation(async connection => {
+      if (connection.type === 'credential' && connection.id === 'b') throw new Error('Synthetic failure')
+      return undefined
+    })
+    await f.prompt()
+    expect(f.resolvedIDs().filter(id => id === 'b')).toHaveLength(reads + 1)
+    expect(f.activate).not.toHaveBeenCalled()
+  })
+
   it.each(providers)('%s: the timer resolves a due standby through OpenCode and reuses its new token on failover', async provider => {
     const monitor = usageFetch()
     const values = credentials(provider)
